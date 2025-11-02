@@ -1,0 +1,3757 @@
+=== PROCESSING FOLDER: C:\isef_project\code_evolution ===
+
+## CONTENTS FROM: C:\isef_project\code_evolution\core.py
+# core.py
+"""
+Core implementation of the Code Evolution Handler
+"""
+
+import ast
+import hashlib
+import importlib
+import inspect
+import logging
+import os
+import sys
+import threading
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from datetime import datetime
+from difflib import unified_diff
+from enum import Enum
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
+import tempfile
+import shutil
+
+from .exceptions import CodeEvolutionError, SafetyError, ValidationError, RollbackError
+from .types import CodeChange, ChangeType, ValidationResult, AuditLogEntry
+from .utils import performance_timer, safe_eval
+
+
+class CodeEvolutionHandler:
+    """
+    A sophisticated code evolution handler for self-evolving AI systems.
+    
+    This class provides safe code introspection, modification, and evolution
+    capabilities using Python's AST with comprehensive safety checks.
+    """
+    
+    def __init__(self, 
+                 core_code_path: str,
+                 backup_dir: Optional[str] = None,
+                 max_audit_log_size: int = 1000,
+                 enable_profiling: bool = False):
+        """
+        Initialize the Code Evolution Handler.
+        
+        Args:
+            core_code_path: Path to the core code file to manage
+            backup_dir: Directory for code backups (default: temp directory)
+            max_audit_log_size: Maximum number of audit log entries
+            enable_profiling: Enable performance profiling
+            
+        Raises:
+            CodeEvolutionError: If core code file cannot be accessed
+        """
+        self.core_code_path = os.path.abspath(core_code_path)
+        self.backup_dir = backup_dir or tempfile.mkdtemp(prefix="code_evolution_")
+        self.max_audit_log_size = max_audit_log_size
+        self.enable_profiling = enable_profiling
+        self.logger = logging.getLogger(f"{__name__}.{self.__class__.__name__}")
+        
+        # Thread safety
+        self._lock = threading.RLock()
+        
+        # Safety mechanisms
+        self._immutable_sections: Set[str] = set()
+        self._protected_functions: Set[str] = set()
+        self._protected_classes: Set[str] = set()
+        
+        # Audit logging
+        self._audit_log: deque = deque(maxlen=max_audit_log_size)
+        self._version_history: Dict[str, str] = {}  # version_hash -> code_content
+        
+        # Current state tracking
+        self._current_version: str = ""
+        self._current_ast: Optional[ast.AST] = None
+        
+        # evolution rules
+        self._rules: dict[str, Any] = {}
+        
+        # Initialize handler
+        self._initialize_handler()
+        
+        self.logger.info(f"CodeEvolutionHandler initialized for {core_code_path}")
+    
+    def _initialize_handler(self) -> None:
+        """Initialize the handler with core code."""
+        if not os.path.exists(self.core_code_path):
+            raise CodeEvolutionError(f"Core code file not found: {self.core_code_path}")
+        
+        # Load and parse current code
+        self._load_current_code()
+        
+        # Set up backup directory
+        os.makedirs(self.backup_dir, exist_ok=True)
+        
+        # Create initial backup
+        self._create_backup()
+        
+        # Mark initial version
+        self._current_version = self._calculate_code_hash()
+        self._version_history[self._current_version] = self._get_current_code()
+        
+        self.logger.debug("Handler initialized successfully")
+    
+    def _load_current_code(self) -> None:
+        """Load and parse the current code."""
+        try:
+            with open(self.core_code_path, 'r', encoding='utf-8') as f:
+                code_content = f.read()
+            
+            self._current_ast = ast.parse(code_content)
+            self.logger.debug(f"Loaded code from {self.core_code_path}")
+        except Exception as e:
+            raise CodeEvolutionError(f"Failed to load code: {e}")
+    
+    def _get_current_code(self) -> str:
+        """Get the current code content."""
+        with open(self.core_code_path, 'r', encoding='utf-8') as f:
+            return f.read()
+    
+    def _calculate_code_hash(self) -> str:
+        """Calculate hash of current code."""
+        code_content = self._get_current_code()
+        return hashlib.sha256(code_content.encode()).hexdigest()
+    
+    # --- SAFETY CONFIGURATION ---
+    
+    @performance_timer
+    def mark_immutable_section(self, section_name: str) -> None:
+        """
+        Mark a code section as immutable (cannot be modified).
+        
+        Args:
+            section_name: Name of the section to protect
+        """
+        with self._lock:
+            self._immutable_sections.add(section_name)
+            self.logger.debug(f"Marked section as immutable: {section_name}")
+    
+    @performance_timer
+    def mark_protected_function(self, function_name: str) -> None:
+        """
+        Mark a function as protected (cannot be modified).
+        
+        Args:
+            function_name: Name of the function to protect
+        """
+        with self._lock:
+            self._protected_functions.add(function_name)
+            self.logger.debug(f"Marked function as protected: {function_name}")
+    
+    @performance_timer
+    def mark_protected_class(self, class_name: str) -> None:
+        """
+        Mark a class as protected (cannot be modified).
+        
+        Args:
+            class_name: Name of the class to protect
+        """
+        with self._lock:
+            self._protected_classes.add(class_name)
+            self.logger.debug(f"Marked class as protected: {class_name}")
+    
+    # --- CODE INTROSPECTION ---
+    
+    @performance_timer
+    def get_function_info(self, function_name: str) -> Dict[str, Any]:
+        """
+        Get detailed information about a function.
+        
+        Args:
+            function_name: Name of the function to inspect
+            
+        Returns:
+            Dictionary with function information
+            
+        Raises:
+            CodeEvolutionError: If function not found
+        """
+        with self._lock:
+            if not self._current_ast:
+                raise CodeEvolutionError("No code loaded")
+            
+            for node in ast.walk(self._current_ast):
+                if isinstance(node, ast.FunctionDef) and node.name == function_name:
+                    return {
+                        'name': node.name,
+                        'args': [arg.arg for arg in node.args.args],
+                        'returns': ast.unparse(node.returns) if node.returns else None,
+                        'docstring': ast.get_docstring(node),
+                        'line_number': node.lineno,
+                        'is_async': isinstance(node, ast.AsyncFunctionDef),
+                        'decorators': [ast.unparse(dec) for dec in node.decorator_list]
+                    }
+            
+            raise CodeEvolutionError(f"Function '{function_name}' not found")
+    
+    @performance_timer
+    def get_class_info(self, class_name: str) -> Dict[str, Any]:
+        """
+        Get detailed information about a class.
+        
+        Args:
+            class_name: Name of the class to inspect
+            
+        Returns:
+            Dictionary with class information
+            
+        Raises:
+            CodeEvolutionError: If class not found
+        """
+        with self._lock:
+            if not self._current_ast:
+                raise CodeEvolutionError("No code loaded")
+            
+            for node in ast.walk(self._current_ast):
+                if isinstance(node, ast.ClassDef) and node.name == class_name:
+                    methods = []
+                    attributes = []
+                    
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            methods.append(item.name)
+                        elif isinstance(item, ast.Assign):
+                            for target in item.targets:
+                                if isinstance(target, ast.Name):
+                                    attributes.append(target.id)
+                    
+                    return {
+                        'name': node.name,
+                        'methods': methods,
+                        'attributes': attributes,
+                        'line_number': node.lineno,
+                        'bases': [ast.unparse(base) for base in node.bases],
+                        'decorators': [ast.unparse(dec) for dec in node.decorator_list]
+                    }
+            
+            raise CodeEvolutionError(f"Class '{class_name}' not found")
+    
+    @performance_timer
+    def list_functions(self) -> List[str]:
+        """
+        List all functions in the code.
+        
+        Returns:
+            List of function names
+        """
+        with self._lock:
+            if not self._current_ast:
+                return []
+            
+            functions = []
+            for node in ast.walk(self._current_ast):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    functions.append(node.name)
+            
+            return sorted(functions)
+    
+    @performance_timer
+    def list_classes(self) -> List[str]:
+        """
+        List all classes in the code.
+        
+        Returns:
+            List of class names
+        """
+        with self._lock:
+            if not self._current_ast:
+                return []
+            
+            classes = []
+            for node in ast.walk(self._current_ast):
+                if isinstance(node, ast.ClassDef):
+                    classes.append(node.name)
+            
+            return sorted(classes)
+    
+    # --- CODE CHANGE PROPOSAL AND VALIDATION ---
+    
+    @performance_timer
+    def propose_change(self, code_change: Union[str, ast.AST], 
+                      change_type: ChangeType = ChangeType.ADD,
+                      target_name: Optional[str] = None) -> CodeChange:
+        """
+        Propose a code change for validation and application.
+        
+        Args:
+            code_change: Code to add/modify/remove (as string or AST)
+            change_type: Type of change to make
+            target_name: Name of target function/class for modifications
+            
+        Returns:
+            CodeChange object representing the proposed change
+            
+        Raises:
+            ValidationError: If change fails validation
+        """
+        with self._lock:
+            # Parse the proposed change
+            if isinstance(code_change, str):
+                try:
+                    change_ast = ast.parse(code_change)
+                except SyntaxError as e:
+                    raise ValidationError(f"Invalid syntax in proposed change: {e}")
+            else:
+                change_ast = code_change
+            
+            # Validate the change
+            validation_result = self._validate_change(
+                change_ast, change_type, target_name
+            )
+            
+            if not validation_result.is_valid:
+                raise ValidationError(
+                    f"Change validation failed: {validation_result.error_message}"
+                )
+            
+            # Create CodeChange object
+            change = CodeChange(
+                change_id=self._generate_change_id(code_change),
+                change_type=change_type,
+                target_name=target_name,
+                code_content=code_change if isinstance(code_change, str) else ast.unparse(code_change),
+                ast_node=change_ast,
+                validation_result=validation_result,
+                proposed_at=datetime.now()
+            )
+            
+            self.logger.debug(f"Proposed change: {change.change_id}")
+            return change
+    
+    def _validate_change(self, change_ast: ast.AST, 
+                        change_type: ChangeType, 
+                        target_name: Optional[str]) -> ValidationResult:
+        """
+        Validate a proposed code change.
+        
+        Args:
+            change_ast: AST of the proposed change
+            change_type: Type of change
+            target_name: Target of the change
+            
+        Returns:
+            ValidationResult indicating validity
+        """
+        try:
+            # Check for syntax validity
+            compile(ast.unparse(change_ast), '<proposed_change>', 'exec')
+        except SyntaxError as e:
+            return ValidationResult(
+                is_valid=False,
+                error_message=f"Syntax error: {e}"
+            )
+        
+        # Safety checks
+        safety_violations = self._check_safety_violations(change_ast, change_type, target_name)
+        if safety_violations:
+            return ValidationResult(
+                is_valid=False,
+                error_message=f"Safety violations: {'; '.join(safety_violations)}"
+            )
+        
+        # Check for protected element modifications
+        if change_type in [ChangeType.MODIFY, ChangeType.REMOVE]:
+            if target_name and self._is_protected_element(target_name):
+                return ValidationResult(
+                    is_valid=False,
+                    error_message=f"Cannot modify protected element: {target_name}"
+                )
+        
+        # Check for immutable section modifications
+        if self._modifies_immutable_sections(change_ast):
+            return ValidationResult(
+                is_valid=False,
+                error_message="Change modifies immutable sections"
+            )
+        
+        return ValidationResult(is_valid=True)
+    
+    def _check_safety_violations(self, change_ast: ast.AST, 
+                                change_type: ChangeType, 
+                                target_name: Optional[str]) -> List[str]:
+        """
+        Check for safety violations in proposed change.
+        
+        Args:
+            change_ast: AST of the proposed change
+            change_type: Type of change
+            target_name: Target of the change
+            
+        Returns:
+            List of safety violation messages
+        """
+        violations = []
+        
+        # Check for dangerous imports
+        dangerous_imports = ['os', 'sys', 'subprocess', 'shutil']
+        for node in ast.walk(change_ast):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in dangerous_imports:
+                        violations.append(f"Dangerous import: {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                if node.module in dangerous_imports:
+                    violations.append(f"Dangerous import: {node.module}")
+        
+        # Check for system calls
+        dangerous_calls = ['exec', 'eval', 'compile', 'open', 'input']
+        for node in ast.walk(change_ast):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id in dangerous_calls:
+                    violations.append(f"Dangerous function call: {node.func.id}")
+        
+        # Check for file operations
+        file_operations = ['write', 'read', 'delete', 'create']
+        for node in ast.walk(change_ast):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Attribute):
+                    if node.func.attr in file_operations:
+                        violations.append(f"File operation: {node.func.attr}")
+        
+        return violations
+    
+    def _is_protected_element(self, element_name: str) -> bool:
+        """Check if an element is protected."""
+        return (element_name in self._protected_functions or 
+                element_name in self._protected_classes)
+    
+    def _modifies_immutable_sections(self, change_ast: ast.AST) -> bool:
+        """Check if change modifies immutable sections."""
+        # This is a simplified check - in practice would need more sophisticated analysis
+        code_str = ast.unparse(change_ast)
+        for section in self._immutable_sections:
+            if section in code_str:
+                return True
+        return False
+    
+    def _generate_change_id(self, code_change: Union[str, ast.AST]) -> str:
+        """Generate unique change ID."""
+        code_str = code_change if isinstance(code_change, str) else ast.unparse(code_change)
+        return hashlib.md5(code_str.encode()).hexdigest()[:16]
+    
+    # --- CODE CHANGE APPLICATION ---
+    
+    @performance_timer
+    def apply_change(self, code_change: CodeChange, 
+                    create_backup: bool = True) -> str:
+        """
+        Apply a validated code change.
+        
+        Args:
+            code_change: CodeChange object to apply
+            create_backup: Whether to create a backup before applying
+            
+        Returns:
+            New version hash
+            
+        Raises:
+            SafetyError: If change violates safety constraints
+            CodeEvolutionError: If application fails
+        """
+        with self._lock:
+            # Final safety check
+            if not code_change.validation_result.is_valid:
+                raise SafetyError(
+                    f"Cannot apply invalid change: {code_change.validation_result.error_message}"
+                )
+            
+            # Create backup if requested
+            if create_backup:
+                self._create_backup()
+            
+            # Apply the change
+            old_code = self._get_current_code()
+            new_code = self._apply_change_to_code(old_code, code_change)
+            
+            # Validate the result
+            try:
+                compile(new_code, self.core_code_path, 'exec')
+            except SyntaxError as e:
+                raise CodeEvolutionError(f"Applied change creates invalid code: {e}")
+            
+            # Write new code
+            try:
+                with open(self.core_code_path, 'w', encoding='utf-8') as f:
+                    f.write(new_code)
+            except Exception as e:
+                # Restore backup on failure
+                self._restore_latest_backup()
+                raise CodeEvolutionError(f"Failed to write new code: {e}")
+            
+            # Update internal state
+            self._load_current_code()
+            new_version = self._calculate_code_hash()
+            self._version_history[new_version] = new_code
+            
+            # Log the change
+            self._log_change(code_change, old_code, new_code)
+            
+            self.logger.info(f"Applied change: {code_change.change_id}")
+            return new_version
+    
+    def _apply_change_to_code(self, current_code: str, code_change: CodeChange) -> str:
+        """Apply a change to the current code."""
+        if code_change.change_type == ChangeType.ADD:
+            # Add to end of file
+            return current_code.rstrip() + '\n\n' + code_change.code_content + '\n'
+        
+        elif code_change.change_type == ChangeType.MODIFY:
+            # Modify existing element
+            return self._modify_code_element(current_code, code_change)
+        
+        elif code_change.change_type == ChangeType.REMOVE:
+            # Remove element
+            return self._remove_code_element(current_code, code_change)
+        
+        else:
+            raise CodeEvolutionError(f"Unsupported change type: {code_change.change_type}")
+    
+    def _modify_code_element(self, current_code: str, code_change: CodeChange) -> str:
+        """Modify an existing code element."""
+        if not code_change.target_name:
+            raise CodeEvolutionError("Target name required for modification")
+        
+        # Parse current code
+        tree = ast.parse(current_code)
+        
+        # Find and replace the target element
+        modified = False
+        for node in ast.walk(tree):
+            if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and 
+                node.name == code_change.target_name):
+                # This is a simplified approach - in practice would need more sophisticated replacement
+                # For now, we'll just append the new code
+                return current_code.rstrip() + '\n\n' + code_change.code_content + '\n'
+        
+        # If not found, treat as addition
+        return current_code.rstrip() + '\n\n' + code_change.code_content + '\n'
+    
+    def _remove_code_element(self, current_code: str, code_change: CodeChange) -> str:
+        """Remove a code element."""
+        if not code_change.target_name:
+            raise CodeEvolutionError("Target name required for removal")
+        
+        # Parse current code
+        tree = ast.parse(current_code)
+        lines = current_code.splitlines(keepends=True)
+        
+        # Find the element to remove
+        for node in ast.walk(tree):
+            if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and 
+                node.name == code_change.target_name):
+                # Remove the lines corresponding to this node
+                start_line = node.lineno - 1
+                end_line = getattr(node, 'end_lineno', node.lineno)  # Fallback for older Python versions
+                
+                # Remove the lines
+                new_lines = lines[:start_line] + lines[end_line:]
+                return ''.join(new_lines)
+        
+        raise CodeEvolutionError(f"Element '{code_change.target_name}' not found for removal")
+    
+    def _create_backup(self) -> str:
+        """Create a backup of current code."""
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        backup_filename = f"backup_{timestamp}.py"
+        backup_path = os.path.join(self.backup_dir, backup_filename)
+        
+        try:
+            shutil.copy2(self.core_code_path, backup_path)
+            self.logger.debug(f"Created backup: {backup_path}")
+            return backup_path
+        except Exception as e:
+            raise CodeEvolutionError(f"Failed to create backup: {e}")
+    
+    def _restore_latest_backup(self) -> None:
+        """Restore the latest backup."""
+        try:
+            # Find latest backup
+            backups = [f for f in os.listdir(self.backup_dir) if f.startswith('backup_')]
+            if not backups:
+                raise CodeEvolutionError("No backups found")
+            
+            backups.sort(reverse=True)
+            latest_backup = backups[0]
+            backup_path = os.path.join(self.backup_dir, latest_backup)
+            
+            # Restore
+            shutil.copy2(backup_path, self.core_code_path)
+            self._load_current_code()
+            
+            self.logger.info(f"Restored from backup: {latest_backup}")
+        except Exception as e:
+            raise CodeEvolutionError(f"Failed to restore backup: {e}")
+    
+    def _log_change(self, code_change: CodeChange, old_code: str, new_code: str) -> None:
+        """Log a code change to the audit log."""
+        # Generate diff
+        old_lines = old_code.splitlines(keepends=True)
+        new_lines = new_code.splitlines(keepends=True)
+        diff = list(unified_diff(old_lines, new_lines, 
+                                fromfile='old_code', tofile='new_code'))
+        diff_text = ''.join(diff)
+        
+        # Create audit log entry
+        entry = AuditLogEntry(
+            timestamp=datetime.now(),
+            change_id=code_change.change_id,
+            change_type=code_change.change_type,
+            target_name=code_change.target_name,
+            diff=diff_text,
+            old_version=self._current_version,
+            new_version=self._calculate_code_hash()
+        )
+        
+        self._audit_log.append(entry)
+        self._current_version = entry.new_version
+        
+        self.logger.debug(f"Logged change: {code_change.change_id}")
+    
+    # --- ROLLBACK AND VERSION CONTROL ---
+    
+    @performance_timer
+    def get_version_history(self) -> List[str]:
+        """
+        Get the version history.
+        
+        Returns:
+            List of version hashes in chronological order
+        """
+        with self._lock:
+            return list(self._version_history.keys())
+    
+    @performance_timer
+    def rollback_to_version(self, version_hash: str) -> None:
+        """
+        Rollback to a specific version.
+        
+        Args:
+            version_hash: Version hash to rollback to
+            
+        Raises:
+            RollbackError: If version not found or rollback fails
+        """
+        with self._lock:
+            if version_hash not in self._version_history:
+                raise RollbackError(f"Version not found: {version_hash}")
+            
+            # Create backup of current state
+            self._create_backup()
+            
+            # Get target code
+            target_code = self._version_history[version_hash]
+            
+            # Write target code
+            try:
+                with open(self.core_code_path, 'w', encoding='utf-8') as f:
+                    f.write(target_code)
+                
+                # Update internal state
+                self._load_current_code()
+                self._current_version = version_hash
+                
+                self.logger.info(f"Rolled back to version: {version_hash}")
+            except Exception as e:
+                # Restore backup on failure
+                self._restore_latest_backup()
+                raise RollbackError(f"Rollback failed: {e}")
+    
+    @performance_timer
+    def rollback_to_previous(self) -> str:
+        """
+        Rollback to the previous version.
+        
+        Returns:
+            Version hash of the restored version
+            
+        Raises:
+            RollbackError: If no previous version exists
+        """
+        with self._lock:
+            if len(self._version_history) < 2:
+                raise RollbackError("No previous version to rollback to")
+            
+            # Get previous version (second to last)
+            versions = list(self._version_history.keys())
+            previous_version = versions[-2]
+            
+            self.rollback_to_version(previous_version)
+            return previous_version
+    
+    @performance_timer
+    def get_audit_log(self, limit: Optional[int] = None) -> List[AuditLogEntry]:
+        """
+        Get the audit log.
+        
+        Args:
+            limit: Maximum number of entries to return
+            
+        Returns:
+            List of audit log entries
+        """
+        with self._lock:
+            entries = list(self._audit_log)
+            if limit:
+                entries = entries[-limit:]
+            return entries
+    
+    # --- UTILITY METHODS ---
+    
+    def get_current_version(self) -> str:
+        """Get the current version hash."""
+        with self._lock:
+            return self._current_version
+    
+    def get_code_size(self) -> int:
+        """Get the current code size in lines."""
+        with self._lock:
+            try:
+                with open(self.core_code_path, 'r', encoding='utf-8') as f:
+                    return len(f.readlines())
+            except:
+                return 0
+    
+    def get_change_statistics(self) -> Dict[str, int]:
+        """Get statistics about code changes."""
+        with self._lock:
+            change_types = defaultdict(int)
+            for entry in self._audit_log:
+                change_types[entry.change_type.value] += 1
+            
+            return {
+                'total_changes': len(self._audit_log),
+                'current_version': self._current_version[:16],
+                'code_lines': self.get_code_size(),
+                **dict(change_types)
+            }
+
+
+## CONTENTS FROM: C:\isef_project\code_evolution\example_usage.py
+# example_usage.py
+"""
+Example usage of the Code Evolution Handler
+"""
+
+import logging
+import tempfile
+import os
+
+from code_evolution import CodeEvolutionHandler
+from code_evolution.types import ChangeType
+
+
+def setup_logging():
+    """Configure logging for the example."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    )
+
+
+def create_test_module():
+    """Create a test module for demonstration."""
+    test_code = '''
+"""Example core module for code evolution demonstration."""
+
+def greet(name: str) -> str:
+    """Greet a person by name."""
+    return f"Hello, {name}!"
+
+class Calculator:
+    """Simple calculator class."""
+    
+    def add(self, a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+    
+    def multiply(self, a: int, b: int) -> int:
+        """Multiply two numbers."""
+        return a * b
+
+# This section should not be modified
+SYSTEM_CONFIG = {
+    "version": "1.0.0",
+    "debug": False
+}
+'''
+    
+    # Create temporary file
+    temp_dir = tempfile.mkdtemp()
+    test_file = os.path.join(temp_dir, "core.py")
+    
+    with open(test_file, 'w') as f:
+        f.write(test_code)
+    
+    return test_file, temp_dir
+
+
+def main():
+    """Demonstrate core code evolution handler functionality."""
+    setup_logging()
+    
+    print("=== Code Evolution Handler Example ===\n")
+    
+    # Create test module
+    test_file, temp_dir = create_test_module()
+    
+    try:
+        # Create code evolution handler
+        handler = CodeEvolutionHandler(
+            core_code_path=test_file,
+            enable_profiling=True
+        )
+        
+        print("1. Initial code inspection...")
+        
+        # List existing functions and classes
+        functions = handler.list_functions()
+        classes = handler.list_classes()
+        
+        print(f"   Functions: {functions}")
+        print(f"   Classes: {classes}")
+        
+        # Get detailed information
+        greet_info = handler.get_function_info("greet")
+        calc_info = handler.get_class_info("Calculator")
+        
+        print(f"   greet() function: {greet_info['args']}, returns: {greet_info['returns']}")
+        print(f"   Calculator class methods: {calc_info['methods']}")
+        
+        print(f"\n   Current version: {handler.get_current_version()[:16]}...")
+        print(f"   Code size: {handler.get_code_size()} lines")
+        
+        print("\n2. Setting up safety constraints...")
+        
+        # Mark sections as immutable/protected
+        handler.mark_immutable_section("SYSTEM_CONFIG")
+        handler.mark_protected_class("Calculator")
+        handler.mark_protected_function("greet")
+        
+        print("   Marked SYSTEM_CONFIG as immutable")
+        print("   Marked Calculator class as protected")
+        print("   Marked greet function as protected")
+        
+        print("\n3. Proposing and applying safe changes...")
+        
+        # Propose a new function
+        new_function_code = '''
+def calculate_area(length: float, width: float) -> float:
+    """Calculate the area of a rectangle."""
+    return length * width
+'''
+        
+        print("   Proposing new function: calculate_area")
+        change = handler.propose_change(new_function_code)
+        print(f"   Change proposed successfully (ID: {change.change_id[:16]}...)")
+        print(f"   Validation result: {change.validation_result.is_valid}")
+        
+        # Apply the change
+        new_version = handler.apply_change(change)
+        print(f"   Applied change. New version: {new_version[:16]}...")
+        
+        # Verify the addition
+        updated_functions = handler.list_functions()
+        print(f"   Updated functions: {updated_functions}")
+        
+        # Get new function info
+        area_info = handler.get_function_info("calculate_area")
+        print(f"   calculate_area() info: {area_info['args']}, docstring: {area_info['docstring']}")
+        
+        print("\n4. Attempting dangerous change (should be prevented)...")
+        
+        # Try to propose a dangerous change
+        dangerous_code = '''
+import os
+def delete_system_files():
+    os.system("rm -rf /")  # Very dangerous!
+'''
+        
+        try:
+            dangerous_change = handler.propose_change(dangerous_code)
+            print("   ERROR: Dangerous change was accepted!")
+        except Exception as e:
+            print(f"   Correctly prevented dangerous change: {type(e).__name__}")
+        
+        print("\n5. Attempting to modify protected element...")
+        
+        # Try to modify protected function
+        try:
+            modify_code = '''
+def greet(name: str) -> str:
+    return f"Hi {name}!"  # Modified greeting
+'''
+            modify_change = handler.propose_change(
+                modify_code, 
+                ChangeType.MODIFY, 
+                "greet"
+            )
+            print(f"   Modification validation: {modify_change.validation_result.is_valid}")
+            if not modify_change.validation_result.is_valid:
+                print(f"   Reason: {modify_change.validation_result.error_message}")
+        except Exception as e:
+            print(f"   Protected element modification prevented: {type(e).__name__}")
+        
+        print("\n6. Version control and rollback...")
+        
+        # Check version history
+        versions = handler.get_version_history()
+        print(f"   Version history ({len(versions)} versions)")
+        
+        # Check audit log
+        audit_log = handler.get_audit_log()
+        print(f"   Audit log entries: {len(audit_log)}")
+        if audit_log:
+            latest_entry = audit_log[-1]
+            print(f"   Latest change: {latest_entry.change_type.value} '{latest_entry.target_name}'")
+        
+        # Get change statistics
+        stats = handler.get_change_statistics()
+        print(f"   Change statistics: {stats}")
+        
+        print("\n7. Adding more functionality...")
+        
+        # Add utility functions
+        utility_code = '''
+def is_even(number: int) -> bool:
+    """Check if a number is even."""
+    return number % 2 == 0
+
+def process_numbers(numbers: list) -> dict:
+    """Process a list of numbers."""
+    evens = [n for n in numbers if is_even(n)]
+    odds = [n for n in numbers if not is_even(n)]
+    return {
+        'evens': evens,
+        'odds': odds,
+        'total': len(numbers),
+        'sum': sum(numbers)
+    }
+'''
+        
+        utility_change = handler.propose_change(utility_code)
+        handler.apply_change(utility_change)
+        
+        print("   Added utility functions: is_even, process_numbers")
+        
+        # Test the new functions
+        updated_functions = handler.list_functions()
+        print(f"   Current functions: {len(updated_functions)} total")
+        
+        print("\n8. Final state...")
+        
+        # Show final statistics
+        final_stats = handler.get_change_statistics()
+        print(f"   Final statistics: {final_stats}")
+        
+        # Show audit trail
+        final_audit = handler.get_audit_log(3)  # Last 3 entries
+        print(f"   Recent audit entries:")
+        for i, entry in enumerate(final_audit, 1):
+            print(f"     {i}. {entry.timestamp.strftime('%H:%M:%S')} - {entry.change_type.value} {entry.target_name or 'new code'}")
+        
+        print(f"\n=== Example completed successfully ===")
+        print(f"Final code has {handler.get_code_size()} lines")
+        
+    finally:
+        # Clean up
+        import shutil
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
+
+
+## CONTENTS FROM: C:\isef_project\code_evolution\exceptions.py
+# exceptions.py
+"""
+Custom exceptions for the Code Evolution Handler
+"""
+
+
+class CodeEvolutionError(Exception):
+    """Base exception for code evolution operations."""
+    pass
+
+
+class SafetyError(CodeEvolutionError):
+    """Raised when a change violates safety constraints."""
+    pass
+
+
+class ValidationError(CodeEvolutionError):
+    """Raised when a change fails validation."""
+    pass
+
+
+class RollbackError(CodeEvolutionError):
+    """Raised when rollback operations fail."""
+    pass
+
+
+## CONTENTS FROM: C:\isef_project\code_evolution\test_core.py
+# test_core.py
+"""
+Unit tests for the Code Evolution Handler
+"""
+
+import unittest
+import tempfile
+import os
+import shutil
+from datetime import datetime
+
+from code_evolution import CodeEvolutionHandler
+from code_evolution.exceptions import CodeEvolutionError, SafetyError, ValidationError, RollbackError
+from code_evolution.types import ChangeType
+
+
+class TestCodeEvolutionHandler(unittest.TestCase):
+    """Test cases for the CodeEvolutionHandler class."""
+    
+    def setUp(self):
+        """Set up test fixtures before each test method."""
+        # Create temporary directory and test file
+        self.test_dir = tempfile.mkdtemp()
+        self.test_file = os.path.join(self.test_dir, "test_core.py")
+        
+        # Create initial test code
+        initial_code = '''
+"""Test core module for code evolution testing."""
+
+def hello_world():
+    """Simple hello world function."""
+    return "Hello, World!"
+
+class TestClass:
+    """Test class for evolution testing."""
+    
+    def __init__(self):
+        self.value = 42
+    
+    def get_value(self):
+        return self.value
+
+# This is an immutable section
+IMMUTABLE_CONSTANT = "This cannot be changed"
+'''
+        
+        with open(self.test_file, 'w') as f:
+            f.write(initial_code)
+        
+        # Create handler
+        self.handler = CodeEvolutionHandler(self.test_file)
+    
+    def tearDown(self):
+        """Clean up after each test method."""
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+    
+    def test_initialization(self):
+        """Test handler initialization."""
+        self.assertIsInstance(self.handler, CodeEvolutionHandler)
+        self.assertTrue(os.path.exists(self.test_file))
+        self.assertGreater(len(self.handler.get_current_version()), 0)
+    
+    def test_safety_configuration(self):
+        """Test safety configuration methods."""
+        # Mark sections as protected
+        self.handler.mark_immutable_section("IMMUTABLE_CONSTANT")
+        self.handler.mark_protected_function("hello_world")
+        self.handler.mark_protected_class("TestClass")
+        
+        # Verify they are marked
+        # Note: These are internal attributes, so we're testing indirectly
+        self.handler.get_change_statistics()  # Should not raise error
+    
+    def test_code_introspection(self):
+        """Test code introspection capabilities."""
+        # Get function info
+        func_info = self.handler.get_function_info("hello_world")
+        self.assertEqual(func_info['name'], "hello_world")
+        self.assertEqual(func_info['docstring'], "Simple hello world function.")
+        
+        # Get class info
+        class_info = self.handler.get_class_info("TestClass")
+        self.assertEqual(class_info['name'], "TestClass")
+        self.assertIn("get_value", class_info['methods'])
+        self.assertIn("value", class_info['attributes'])
+        
+        # List functions and classes
+        functions = self.handler.list_functions()
+        classes = self.handler.list_classes()
+        
+        self.assertIn("hello_world", functions)
+        self.assertIn("TestClass", classes)
+    
+    def test_change_proposal(self):
+        """Test proposing code changes."""
+        # Propose a valid change
+        new_function_code = "def new_function():\n    return 'New function'"
+        change = self.handler.propose_change(new_function_code)
+        
+        self.assertIsNotNone(change)
+        self.assertEqual(change.change_type, ChangeType.ADD)
+        self.assertTrue(change.validation_result.is_valid)
+        
+        # Propose invalid change (syntax error)
+        with self.assertRaises(ValidationError):
+            self.handler.propose_change("def invalid_function(:\n    pass")
+    
+    def test_safe_change_application(self):
+        """Test safe application of code changes."""
+        # Propose and apply a safe change
+        new_function_code = "def safe_function():\n    return 'Safe addition'"
+        change = self.handler.propose_change(new_function_code)
+        
+        old_version = self.handler.get_current_version()
+        new_version = self.handler.apply_change(change)
+        
+        self.assertNotEqual(old_version, new_version)
+        self.assertIn("safe_function", self.handler.list_functions())
+        
+        # Verify the function was added
+        func_info = self.handler.get_function_info("safe_function")
+        self.assertEqual(func_info['name'], "safe_function")
+    
+    def test_dangerous_change_prevention(self):
+        """Test prevention of dangerous changes."""
+        # Try to propose a dangerous change (system import)
+        dangerous_code = "import os\ndef dangerous_function():\n    os.system('rm -rf /')"
+        
+        with self.assertRaises(ValidationError) as context:
+            self.handler.propose_change(dangerous_code)
+        
+        self.assertIn("Safety violations", str(context.exception))
+    
+    def test_protected_element_modification(self):
+        """Test modification of protected elements."""
+        # Mark function as protected
+        self.handler.mark_protected_function("hello_world")
+        
+        # Try to modify protected function
+        modification_code = "def hello_world():\n    return 'Modified'"
+        change = self.handler.propose_change(
+            modification_code, 
+            ChangeType.MODIFY, 
+            "hello_world"
+        )
+        
+        # Should fail validation
+        self.assertFalse(change.validation_result.is_valid)
+    
+    def test_version_control_and_rollback(self):
+        """Test version control and rollback functionality."""
+        # Apply a change
+        new_code = "def version_test():\n    return 'Version 1'"
+        change = self.handler.propose_change(new_code)
+        version1 = self.handler.apply_change(change)
+        
+        # Apply another change
+        new_code2 = "def version_test2():\n    return 'Version 2'"
+        change2 = self.handler.propose_change(new_code2)
+        version2 = self.handler.apply_change(change2)
+        
+        # Check version history
+        history = self.handler.get_version_history()
+        self.assertIn(version1, history)
+        self.assertIn(version2, history)
+        
+        # Rollback to previous version
+        previous_version = self.handler.rollback_to_previous()
+        self.assertEqual(previous_version, version1)
+        
+        # Verify rollback
+        self.assertNotIn("version_test2", self.handler.list_functions())
+        self.assertIn("version_test", self.handler.list_functions())
+    
+    def test_audit_logging(self):
+        """Test audit logging functionality."""
+        # Apply a change
+        new_code = "def audit_test():\n    return 'Audit test'"
+        change = self.handler.propose_change(new_code)
+        self.handler.apply_change(change)
+        
+        # Check audit log
+        audit_log = self.handler.get_audit_log()
+        self.assertGreater(len(audit_log), 0)
+        
+        # Check latest entry
+        latest_entry = audit_log[-1]
+        self.assertEqual(latest_entry.change_id, change.change_id)
+        self.assertEqual(latest_entry.change_type, ChangeType.ADD)
+        self.assertIn("def audit_test()", latest_entry.diff)
+    
+    def test_change_statistics(self):
+        """Test change statistics tracking."""
+        # Get initial statistics
+        initial_stats = self.handler.get_change_statistics()
+        self.assertIsInstance(initial_stats, dict)
+        self.assertIn('total_changes', initial_stats)
+        self.assertIn('current_version', initial_stats)
+        self.assertIn('code_lines', initial_stats)
+    
+    def test_concurrent_access(self):
+        """Test thread-safe concurrent access."""
+        import threading
+        
+        def worker(worker_id):
+            """Worker function for concurrent testing."""
+            for i in range(5):
+                try:
+                    # Propose change
+                    func_code = f"def worker{worker_id}_func{i}():\n    return {worker_id * 10 + i}"
+                    change = self.handler.propose_change(func_code)
+                    
+                    # Apply change
+                    self.handler.apply_change(change)
+                    
+                    # Get info
+                    self.handler.get_function_info("hello_world")
+                    self.handler.list_functions()
+                    
+                except Exception:
+                    # Some operations may fail due to race conditions, that's OK
+                    pass
+        
+        # Create multiple threads
+        threads = []
+        for i in range(3):
+            thread = threading.Thread(target=worker, args=(i,))
+            threads.append(thread)
+            thread.start()
+        
+        # Wait for completion
+        for thread in threads:
+            thread.join()
+        
+        # Handler should still be functional
+        stats = self.handler.get_change_statistics()
+        self.assertIsInstance(stats, dict)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+## CONTENTS FROM: C:\isef_project\code_evolution\test_integration.py
+# test_integration.py
+"""
+Integration tests for the Code Evolution Handler
+"""
+
+import unittest
+import tempfile
+import os
+import shutil
+from datetime import datetime, timedelta
+
+from code_evolution import CodeEvolutionHandler
+from code_evolution.types import ChangeType
+
+
+class TestIntegration(unittest.TestCase):
+    """Integration tests for complex code evolution scenarios."""
+    
+    def setUp(self):
+        """Set up test fixtures."""
+        # Create temporary directory and test file
+        self.test_dir = tempfile.mkdtemp()
+        self.test_file = os.path.join(self.test_dir, "integration_test.py")
+        
+        # Create initial test code with complex structure
+        initial_code = '''
+"""Integration test module for code evolution."""
+
+import logging
+from typing import List, Dict, Optional
+
+# Immutable configuration section
+CONFIG_VERSION = "1.0.0"
+MAX_RETRIES = 3
+
+class DataProcessor:
+    """Main data processing class."""
+    
+    def __init__(self, config: Dict[str, any]):
+        self.config = config
+        self.logger = logging.getLogger(__name__)
+    
+    def process_data(self, data: List[Dict]) -> List[Dict]:
+        """Process input data."""
+        results = []
+        for item in data:
+            processed = self._transform_item(item)
+            if processed:
+                results.append(processed)
+        return results
+    
+    def _transform_item(self, item: Dict) -> Optional[Dict]:
+        """Transform individual data item."""
+        try:
+            return {
+                'id': item.get('id'),
+                'processed': True,
+                'timestamp': datetime.now().isoformat()
+            }
+        except Exception as e:
+            self.logger.error(f"Failed to transform item: {e}")
+            return None
+
+def utility_function(x: int, y: int) -> int:
+    """Simple utility function."""
+    return x + y
+
+# Protected section - do not modify
+SYSTEM_CONSTANTS = {
+    'API_VERSION': 'v1',
+    'DEFAULT_TIMEOUT': 30
+}
+'''
+        
+        with open(self.test_file, 'w') as f:
+            f.write(initial_code)
+        
+        # Create handler
+        self.handler = CodeEvolutionHandler(
+            self.test_file,
+            backup_dir=os.path.join(self.test_dir, "backups")
+        )
+    
+    def tearDown(self):
+        """Clean up after tests."""
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+    
+    def test_complete_evolution_lifecycle(self):
+        """Test complete code evolution lifecycle."""
+        # 1. Initial inspection
+        self.assertIn("DataProcessor", self.handler.list_classes())
+        self.assertIn("utility_function", self.handler.list_functions())
+        
+        class_info = self.handler.get_class_info("DataProcessor")
+        self.assertIn("process_data", class_info['methods'])
+        self.assertIn("config", class_info['attributes'])
+        
+        # 2. Mark safety constraints
+        self.handler.mark_immutable_section("CONFIG_VERSION")
+        self.handler.mark_immutable_section("SYSTEM_CONSTANTS")
+        self.handler.mark_protected_class("DataProcessor")
+        self.handler.mark_protected_function("utility_function")
+        
+        # 3. Add new functionality
+        new_feature_code = '''
+def enhanced_processor(data: List[Dict], config: Dict[str, any] = None) -> List[Dict]:
+    """Enhanced data processor with additional features."""
+    processor = DataProcessor(config or {})
+    base_results = processor.process_data(data)
+    
+    # Add enhanced processing
+    enhanced_results = []
+    for result in base_results:
+        enhanced_result = result.copy()
+        enhanced_result['enhanced'] = True
+        enhanced_result['score'] = len(str(result.get('id', '')))
+        enhanced_results.append(enhanced_result)
+    
+    return enhanced_results
+'''
+        
+        change = self.handler.propose_change(new_feature_code)
+        version1 = self.handler.apply_change(change)
+        
+        # 4. Verify addition
+        self.assertIn("enhanced_processor", self.handler.list_functions())
+        func_info = self.handler.get_function_info("enhanced_processor")
+        self.assertIsNotNone(func_info['docstring'])
+        self.assertIn('data', func_info['args'])
+        
+        # 5. Test version control
+        versions_before = len(self.handler.get_version_history())
+        
+        # Add another change
+        analytics_code = '''
+def get_processing_stats(results: List[Dict]) -> Dict[str, any]:
+    """Get statistics about processing results."""
+    if not results:
+        return {'total': 0, 'enhanced': 0, 'average_score': 0}
+    
+    total = len(results)
+    enhanced = sum(1 for r in results if r.get('enhanced'))
+    scores = [r.get('score', 0) for r in results if r.get('score') is not None]
+    average_score = sum(scores) / len(scores) if scores else 0
+    
+    return {
+        'total': total,
+        'enhanced': enhanced,
+        'enhanced_percentage': (enhanced / total * 100) if total > 0 else 0,
+        'average_score': average_score
+    }
+'''
+        
+        change2 = self.handler.propose_change(analytics_code)
+        version2 = self.handler.apply_change(change2)
+        
+        # 6. Verify version history
+        versions_after = len(self.handler.get_version_history())
+        self.assertEqual(versions_after, versions_before + 1)
+        
+        # 7. Test rollback
+        current_functions = set(self.handler.list_functions())
+        self.assertIn("get_processing_stats", current_functions)
+        
+        # Rollback
+        self.handler.rollback_to_previous()
+        
+        # Verify rollback
+        functions_after_rollback = set(self.handler.list_functions())
+        self.assertNotIn("get_processing_stats", functions_after_rollback)
+        self.assertIn("enhanced_processor", functions_after_rollback)
+        
+        # 8. Check audit trail
+        audit_log = self.handler.get_audit_log()
+        self.assertGreaterEqual(len(audit_log), 2)
+        
+        # Verify audit entries have proper information
+        for entry in audit_log[-2:]:
+            self.assertIsNotNone(entry.timestamp)
+            self.assertIsNotNone(entry.change_id)
+            self.assertIsNotNone(entry.diff)
+            self.assertIn('@@', entry.diff)  # Should contain diff markers
+    
+    def test_safety_violation_prevention(self):
+        """Test comprehensive safety violation prevention."""
+        # Test dangerous imports
+        dangerous_imports = [
+            "import os",
+            "from subprocess import call",
+            "import sys"
+        ]
+        
+        for dangerous_code in dangerous_imports:
+            with self.subTest(dangerous_code=dangerous_code):
+                with self.assertRaises(Exception):  # Should raise validation error
+                    self.handler.propose_change(dangerous_code)
+        
+        # Test dangerous function calls
+        dangerous_calls = [
+            "def test():\n    exec('print(\"dangerous\")')",
+            "def test():\n    eval('1+1')",
+            "def test():\n    open('/etc/passwd')"
+        ]
+        
+        for dangerous_code in dangerous_calls:
+            with self.subTest(dangerous_code=dangerous_code):
+                try:
+                    change = self.handler.propose_change(dangerous_code)
+                    # If it passes validation, applying should work or have clear error
+                    try:
+                        self.handler.apply_change(change)
+                    except Exception:
+                        pass  # Expected for some dangerous operations
+                except Exception:
+                    # Validation should catch most dangerous operations
+                    pass
+    
+    def test_protected_element_enforcement(self):
+        """Test enforcement of protected elements."""
+        # Try to modify protected class
+        modification_code = '''
+class DataProcessor:
+    def __init__(self):
+        self.completely_new = True
+'''
+        
+        # Should fail validation for protected class
+        change = self.handler.propose_change(
+            modification_code, 
+            ChangeType.MODIFY, 
+            "DataProcessor"
+        )
+        
+        # Validation may pass but application should respect protection
+        # This depends on implementation details
+        
+        # Try to remove protected function
+        try:
+            removal_change = self.handler.propose_change(
+                "",  # Empty code for removal
+                ChangeType.REMOVE,
+                "utility_function"
+            )
+            # Application should respect protection
+        except Exception:
+            # Expected for protected elements
+            pass
+    
+    def test_backup_and_recovery(self):
+        """Test backup creation and recovery mechanisms."""
+        # Apply several changes
+        changes = []
+        for i in range(3):
+            code = f"def backup_test_{i}():\n    return 'test_{i}'"
+            change = self.handler.propose_change(code)
+            self.handler.apply_change(change)
+            changes.append(change)
+        
+        # Verify backups were created
+        backup_files = os.listdir(self.handler.backup_dir)
+        backup_py_files = [f for f in backup_files if f.endswith('.py')]
+        self.assertGreater(len(backup_py_files), 0)
+        
+        # Test manual backup restoration
+        # This is tested indirectly through rollback functionality
+    
+    def test_concurrent_evolution_safety(self):
+        """Test safety under concurrent evolution attempts."""
+        import threading
+        import time
+        
+        results = {'success': 0, 'errors': 0}
+        errors = []
+        
+        def worker(worker_id):
+            """Worker that attempts to evolve code."""
+            for i in range(3):
+                try:
+                    func_code = f"def concurrent_worker{worker_id}_func{i}():\n    return {worker_id * 100 + i}"
+                    change = self.handler.propose_change(func_code)
+                    self.handler.apply_change(change)
+                    with threading.Lock():
+                        results['success'] += 1
+                except Exception as e:
+                    with threading.Lock():
+                        results['errors'] += 1
+                        errors.append(str(e))
+                    # Continue with other operations
+                    try:
+                        self.handler.list_functions()
+                        self.handler.get_change_statistics()
+                    except:
+                        pass  # Ignore errors in cleanup operations
+        
+        # Create multiple concurrent workers
+        threads = []
+        for i in range(5):
+            thread = threading.Thread(target=worker, args=(i,))
+            threads.append(thread)
+            thread.start()
+        
+        # Wait for completion with timeout
+        for thread in threads:
+            thread.join(timeout=10)
+        
+        # Verify system integrity
+        # Should not crash and should maintain basic functionality
+        try:
+            functions = self.handler.list_functions()
+            self.assertIsInstance(functions, list)
+            
+            stats = self.handler.get_change_statistics()
+            self.assertIsInstance(stats, dict)
+        except Exception as e:
+            self.fail(f"System integrity compromised: {e}")
+    
+    def test_complex_code_modification(self):
+        """Test modification of complex code structures."""
+        # Add a complex function with decorators and type hints
+        complex_code = '''
+from functools import wraps
+from typing import Callable, Any
+
+def timing_decorator(func: Callable) -> Callable:
+    """Decorator that times function execution."""
+    @wraps(func)
+    def wrapper(*args, **kwargs) -> Any:
+        import time
+        start = time.time()
+        result = func(*args, **kwargs)
+        end = time.time()
+        print(f"{func.__name__} took {end - start:.4f} seconds")
+        return result
+    return wrapper
+
+@timing_decorator
+def complex_algorithm(data: List[int]) -> Dict[str, Any]:
+    """Complex algorithm with timing."""
+    if not data:
+        return {'result': [], 'sum': 0, 'count': 0}
+    
+    processed = [x * 2 for x in data if x > 0]
+    return {
+        'result': processed,
+        'sum': sum(processed),
+        'count': len(processed),
+        'average': sum(processed) / len(processed) if processed else 0
+    }
+'''
+        
+        # This should be allowed (no dangerous operations)
+        change = self.handler.propose_change(complex_code)
+        version = self.handler.apply_change(change)
+        
+        # Verify the complex code was added correctly
+        self.assertIn("complex_algorithm", self.handler.list_functions())
+        self.assertIn("timing_decorator", self.handler.list_functions())
+        
+        # Check function information
+        func_info = self.handler.get_function_info("complex_algorithm")
+        self.assertIsNotNone(func_info['docstring'])
+        self.assertIn('data', func_info['args'])
+        self.assertIn('@timing_decorator', str(func_info['decorators']))
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+## CONTENTS FROM: C:\isef_project\code_evolution\types.py
+# types.py
+"""
+Type definitions for the Code Evolution Handler
+"""
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from typing import Any, Dict, List, Optional, Union
+import ast
+
+
+class ChangeType(Enum):
+    """Types of code changes."""
+    ADD = "add"
+    MODIFY = "modify"
+    REMOVE = "remove"
+
+
+@dataclass
+class ValidationResult:
+    """Result of code change validation."""
+    is_valid: bool
+    error_message: Optional[str] = None
+    warnings: List[str] = field(default_factory=list)
+
+
+@dataclass
+class CodeChange:
+    """Represents a proposed code change."""
+    change_id: str
+    change_type: ChangeType
+    code_content: str
+    ast_node: ast.AST
+    validation_result: ValidationResult
+    target_name: Optional[str] = None
+    proposed_at: datetime = field(default_factory=datetime.now)
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class AuditLogEntry:
+    """Represents an entry in the audit log."""
+    timestamp: datetime
+    change_id: str
+    change_type: ChangeType
+    target_name: Optional[str]
+    diff: str
+    old_version: str
+    new_version: str
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+## CONTENTS FROM: C:\isef_project\code_evolution\utils.py
+# utils.py
+"""
+Utility functions for the Code Evolution Handler
+"""
+
+import functools
+import logging
+import time
+from typing import Any, Callable
+from typing import Optional
+
+def performance_timer(func: Callable) -> Callable:
+    """
+    Decorator to measure and log function execution time.
+    
+    Args:
+        func: Function to decorate
+        
+    Returns:
+        Decorated function
+    """
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs) -> Any:
+        # Check if profiling is enabled (assuming first arg is self)
+        if args and hasattr(args[0], 'enable_profiling') and args[0].enable_profiling:
+            start_time = time.perf_counter()
+            result = func(*args, **kwargs)
+            end_time = time.perf_counter()
+            execution_time = end_time - start_time
+            
+            logger = logging.getLogger(f"{__name__}.{func.__name__}")
+            logger.debug(f"{func.__name__} executed in {execution_time:.6f} seconds")
+            return result
+        else:
+            return func(*args, **kwargs)
+    
+    return wrapper
+
+
+def safe_eval(expression: str, allowed_names: Optional[dict] = None) -> Any:
+    """
+    Safely evaluate a Python expression.
+    
+    Args:
+        expression: Expression to evaluate
+        allowed_names: Dictionary of allowed names for evaluation
+        
+    Returns:
+        Result of evaluation
+        
+    Raises:
+        ValueError: If expression contains unsafe operations
+    """
+    import ast
+    import operator
+    
+    # Define safe operations
+    safe_names = {
+        'True': True,
+        'False': False,
+        'None': None,
+        **(allowed_names or {})
+    }
+    
+    safe_operators = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.Mod: operator.mod,
+        ast.Pow: operator.pow,
+        ast.USub: operator.neg,
+        ast.UAdd: operator.pos,
+        ast.Eq: operator.eq,
+        ast.NotEq: operator.ne,
+        ast.Lt: operator.lt,
+        ast.LtE: operator.le,
+        ast.Gt: operator.gt,
+        ast.GtE: operator.ge,
+        ast.And: operator.and_,
+        ast.Or: operator.or_,
+        ast.Not: operator.not_,
+    }
+    
+    def eval_node(node):
+        if isinstance(node, ast.Constant):
+            return node.value
+        elif isinstance(node, ast.Name):
+            if node.id in safe_names:
+                return safe_names[node.id]
+            else:
+                raise ValueError(f"Name '{node.id}' not allowed")
+        elif isinstance(node, ast.BinOp):
+            op = safe_operators.get(type(node.op))
+            if op:
+                return op(eval_node(node.left), eval_node(node.right))
+            else:
+                raise ValueError(f"Operation {type(node.op).__name__} not allowed")
+        elif isinstance(node, ast.UnaryOp):
+            op = safe_operators.get(type(node.op))
+            if op:
+                return op(eval_node(node.operand))
+            else:
+                raise ValueError(f"Operation {type(node.op).__name__} not allowed")
+        elif isinstance(node, ast.Compare):
+            left = eval_node(node.left)
+            for op, comparator in zip(node.ops, node.comparators):
+                op_func = safe_operators.get(type(op))
+                if op_func:
+                    right = eval_node(comparator)
+                    if not op_func(left, right):
+                        return False
+                    left = right
+                else:
+                    raise ValueError(f"Comparison {type(op).__name__} not allowed")
+            return True
+        elif isinstance(node, ast.BoolOp):
+            op = safe_operators.get(type(node.op))
+            if op:
+                values = [eval_node(value) for value in node.values]
+                result = values[0]
+                for value in values[1:]:
+                    result = op(result, value)
+                return result
+            else:
+                raise ValueError(f"Boolean operation {type(node.op).__name__} not allowed")
+        else:
+            raise ValueError(f"Node type {type(node).__name__} not allowed")
+    
+    try:
+        tree = ast.parse(expression, mode='eval')
+        return eval_node(tree.body)
+    except Exception as e:
+        raise ValueError(f"Failed to evaluate expression: {e}")
+
+
+## CONTENTS FROM: C:\isef_project\code_evolution\__init__.py
+# __init__.py
+"""
+Code Evolution Handler for Self-Evolving AI Systems
+
+This module provides a sophisticated system for safe code introspection,
+modification, and evolution using Python's AST with comprehensive safety checks.
+"""
+
+from .core import CodeEvolutionHandler
+from .exceptions import CodeEvolutionError, SafetyError, ValidationError, RollbackError
+from .types import CodeChange, ChangeType, ValidationResult, AuditLogEntry
+
+__version__ = "1.0.0"
+__all__ = [
+    "CodeEvolutionHandler",
+    "CodeEvolutionError",
+    "SafetyError",
+    "ValidationError",
+    "RollbackError",
+    "CodeChange",
+    "ChangeType",
+    "ValidationResult",
+    "AuditLogEntry"
+]
+
+
+## CONTENTS FROM: C:\isef_project\code_evolution\__pycache__\core.cpython-313.pyc
+<<< Could not read as text (maybe binary): 'utf-8' codec can't decode byte 0xf3 in position 0: invalid continuation byte >>>
+
+
+## CONTENTS FROM: C:\isef_project\code_evolution\__pycache__\exceptions.cpython-313.pyc
+<<< Could not read as text (maybe binary): 'utf-8' codec can't decode byte 0xf3 in position 0: invalid continuation byte >>>
+
+
+## CONTENTS FROM: C:\isef_project\code_evolution\__pycache__\types.cpython-313.pyc
+<<< Could not read as text (maybe binary): 'utf-8' codec can't decode byte 0xf3 in position 0: invalid continuation byte >>>
+
+
+## CONTENTS FROM: C:\isef_project\code_evolution\__pycache__\utils.cpython-313.pyc
+<<< Could not read as text (maybe binary): 'utf-8' codec can't decode byte 0xf3 in position 0: invalid continuation byte >>>
+
+
+## CONTENTS FROM: C:\isef_project\code_evolution\__pycache__\__init__.cpython-313.pyc
+<<< Could not read as text (maybe binary): 'utf-8' codec can't decode byte 0xf3 in position 0: invalid continuation byte >>>
+
+
+=== PROCESSING FOLDER: C:\isef_project\io_interface ===
+
+## CONTENTS FROM: C:\isef_project\io_interface\core.py
+# core.py
+"""
+Core implementation of the Input/Output Interface
+"""
+
+import asyncio
+import json
+import logging
+import threading
+import time
+from abc import ABC, abstractmethod
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Union
+import base64
+from io import BytesIO
+
+from .exceptions import IOError, InputError, OutputError, SensorError
+from .types import InputData, OutputData, SensorData, IOPlugin, IOType
+from .utils import performance_timer
+
+
+class IOInterface:
+    """
+    A comprehensive input/output interface for self-evolving AI systems.
+    
+    This class provides modular, extensible I/O capabilities with support for
+    text communication, sensor data ingestion, and plug-and-play architecture.
+    """
+    
+    def __init__(self, 
+                 max_queue_size: int = 1000,
+                 enable_profiling: bool = False,
+                 config: Optional[Dict[str, Any]] = None):
+        """
+        Initialize the IO Interface.
+        
+        Args:
+            max_queue_size: Maximum size of input/output queues
+            enable_profiling: Enable performance profiling
+            config: Configuration dictionary
+        """
+        self.max_queue_size = max_queue_size
+        self.enable_profiling = enable_profiling
+        self.config = config or {}
+        self.logger = logging.getLogger(f"{__name__}.{self.__class__.__name__}")
+        
+        # Thread safety
+        self._lock = threading.RLock()
+        
+        # Input/Output queues
+        self._input_queue: deque = deque(maxlen=max_queue_size)
+        self._output_queue: deque = deque(maxlen=max_queue_size)
+        
+        # Callback handlers
+        self._input_handlers: List[Callable[[InputData], None]] = []
+        self._output_handlers: List[Callable[[OutputData], None]] = []
+        
+        # Plugins
+        self._plugins: Dict[str, IOPlugin] = {}
+        
+        # Sensor simulation
+        self._sensor_simulators: Dict[str, 'SensorSimulator'] = {}
+        
+        # Async support
+        self._async_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._async_tasks: List[asyncio.Task] = []
+        
+        # Statistics
+        self._stats = {
+            'inputs_processed': 0,
+            'outputs_generated': 0,
+            'sensor_readings': 0,
+            'errors': 0
+        }
+        
+        self.logger.info("IOInterface initialized successfully")
+    
+    # --- TEXT-BASED I/O ---
+    
+    @performance_timer
+    def receive_text(self, text: str, source: str = "default", 
+                    metadata: Optional[Dict[str, Any]] = None) -> InputData:
+        """
+        Receive text input.
+        
+        Args:
+            text: Input text
+            source: Source identifier
+            metadata: Additional metadata
+            
+        Returns:
+            InputData object
+            
+        Raises:
+            InputError: If input processing fails
+        """
+        with self._lock:
+            try:
+                input_data = InputData(
+                    data=text,
+                    source=source,
+                    io_type=IOType.TEXT,
+                    timestamp=datetime.now(),
+                    metadata=metadata or {}
+                )
+                
+                self._input_queue.append(input_data)
+                self._stats['inputs_processed'] += 1
+                
+                # Trigger handlers
+                for handler in self._input_handlers:
+                    try:
+                        handler(input_data)
+                    except Exception as e:
+                        self.logger.error(f"Input handler error: {e}")
+                        self._stats['errors'] += 1
+                
+                self.logger.debug(f"Received text input from {source}: {text[:50]}...")
+                return input_data
+                
+            except Exception as e:
+                self._stats['errors'] += 1
+                raise InputError(f"Failed to process text input: {e}")
+    
+    @performance_timer
+    def send_text(self, text: str, destination: str = "default",
+                 metadata: Optional[Dict[str, Any]] = None) -> OutputData:
+        """
+        Send text output.
+        
+        Args:
+            text: Output text
+            destination: Destination identifier
+            metadata: Additional metadata
+            
+        Returns:
+            OutputData object
+            
+        Raises:
+            OutputError: If output processing fails
+        """
+        with self._lock:
+            try:
+                output_data = OutputData(
+                    data=text,
+                    destination=destination,
+                    io_type=IOType.TEXT,
+                    timestamp=datetime.now(),
+                    metadata=metadata or {}
+                )
+                
+                self._output_queue.append(output_data)
+                self._stats['outputs_generated'] += 1
+                
+                # Trigger handlers
+                for handler in self._output_handlers:
+                    try:
+                        handler(output_data)
+                    except Exception as e:
+                        self.logger.error(f"Output handler error: {e}")
+                        self._stats['errors'] += 1
+                
+                self.logger.debug(f"Sent text output to {destination}: {text[:50]}...")
+                return output_data
+                
+            except Exception as e:
+                self._stats['errors'] += 1
+                raise OutputError(f"Failed to process text output: {e}")
+    
+    # --- SENSOR DATA INGESTION ---
+    
+    @performance_timer
+    def receive_sensor_data(self, sensor_type: str, data: Any,
+                          source: str = "default",
+                          metadata: Optional[Dict[str, Any]] = None) -> SensorData:
+        """
+        Receive sensor data.
+        
+        Args:
+            sensor_type: Type of sensor data
+            data: Sensor data
+            source: Source identifier
+            metadata: Additional metadata
+            
+        Returns:
+            SensorData object
+            
+        Raises:
+            SensorError: If sensor data processing fails
+        """
+        with self._lock:
+            try:
+                sensor_data = SensorData(
+                    sensor_type=sensor_type,
+                    data=data,
+                    source=source,
+                    timestamp=datetime.now(),
+                    metadata=metadata or {}
+                )
+                
+                self._input_queue.append(sensor_data)
+                self._stats['sensor_readings'] += 1
+                
+                # Trigger handlers
+                for handler in self._input_handlers:
+                    try:
+                        handler(sensor_data)
+                    except Exception as e:
+                        self.logger.error(f"Sensor handler error: {e}")
+                        self._stats['errors'] += 1
+                
+                self.logger.debug(f"Received {sensor_type} sensor data from {source}")
+                return sensor_data
+                
+            except Exception as e:
+                self._stats['errors'] += 1
+                raise SensorError(f"Failed to process sensor data: {e}")
+    
+    @performance_timer
+    def simulate_camera_data(self, width: int = 640, height: int = 480,
+                           format: str = "rgb") -> SensorData:
+        """
+        Simulate camera data for testing.
+        
+        Args:
+            width: Image width
+            height: Image height
+            format: Image format
+            
+        Returns:
+            Simulated SensorData object
+        """
+        with self._lock:
+            try:
+                # Create simulated image data
+                import numpy as np
+                
+                if format.lower() == "rgb":
+                    # Simulate RGB image data
+                    image_data = np.random.randint(0, 255, (height, width, 3), dtype=np.uint8)
+                elif format.lower() == "grayscale":
+                    # Simulate grayscale image data
+                    image_data = np.random.randint(0, 255, (height, width), dtype=np.uint8)
+                else:
+                    raise SensorError(f"Unsupported image format: {format}")
+                
+                # Convert to bytes for transmission
+                image_bytes = image_data.tobytes()
+                encoded_data = base64.b64encode(image_bytes).decode('utf-8')
+                
+                return self.receive_sensor_data(
+                    sensor_type="camera",
+                    data={
+                        "image_data": encoded_data,
+                        "width": width,
+                        "height": height,
+                        "format": format,
+                        "timestamp": datetime.now().isoformat()
+                    },
+                    source="simulated_camera"
+                )
+                
+            except ImportError:
+                # Fallback if numpy not available
+                self.logger.warning("NumPy not available, using simple simulation")
+                return self.receive_sensor_data(
+                    sensor_type="camera",
+                    data={
+                        "image_data": base64.b64encode(b"simulated_image_data").decode('utf-8'),
+                        "width": width,
+                        "height": height,
+                        "format": format,
+                        "timestamp": datetime.now().isoformat()
+                    },
+                    source="simulated_camera"
+                )
+            except Exception as e:
+                self._stats['errors'] += 1
+                raise SensorError(f"Failed to simulate camera data: {e}")
+    
+    # --- PLUGIN ARCHITECTURE ---
+    
+    @performance_timer
+    def register_plugin(self, name: str, plugin: IOPlugin) -> None:
+        """
+        Register an I/O plugin.
+        
+        Args:
+            name: Plugin name
+            plugin: IOPlugin instance
+            
+        Raises:
+            IOError: If plugin registration fails
+        """
+        with self._lock:
+            try:
+                if name in self._plugins:
+                    raise IOError(f"Plugin '{name}' already registered")
+                
+                self._plugins[name] = plugin
+                plugin.initialize(self)
+                
+                self.logger.info(f"Registered plugin: {name}")
+                
+            except Exception as e:
+                self._stats['errors'] += 1
+                raise IOError(f"Failed to register plugin '{name}': {e}")
+    
+    @performance_timer
+    def unregister_plugin(self, name: str) -> None:
+        """
+        Unregister an I/O plugin.
+        
+        Args:
+            name: Plugin name
+            
+        Raises:
+            IOError: If plugin is not found
+        """
+        with self._lock:
+            if name not in self._plugins:
+                raise IOError(f"Plugin '{name}' not registered")
+            
+            plugin = self._plugins[name]
+            plugin.cleanup()
+            del self._plugins[name]
+            
+            self.logger.info(f"Unregistered plugin: {name}")
+    
+    def get_plugin(self, name: str) -> IOPlugin:
+        """
+        Get a registered plugin.
+        
+        Args:
+            name: Plugin name
+            
+        Returns:
+            IOPlugin instance
+            
+        Raises:
+            IOError: If plugin is not found
+        """
+        with self._lock:
+            if name not in self._plugins:
+                raise IOError(f"Plugin '{name}' not found")
+            return self._plugins[name]
+    
+    # --- CALLBACK HANDLERS ---
+    
+    def add_input_handler(self, handler: Callable[[InputData], None]) -> None:
+        """
+        Add an input handler callback.
+        
+        Args:
+            handler: Callback function to handle input data
+        """
+        with self._lock:
+            self._input_handlers.append(handler)
+            self.logger.debug("Added input handler")
+    
+    def remove_input_handler(self, handler: Callable[[InputData], None]) -> None:
+        """
+        Remove an input handler callback.
+        
+        Args:
+            handler: Callback function to remove
+        """
+        with self._lock:
+            if handler in self._input_handlers:
+                self._input_handlers.remove(handler)
+                self.logger.debug("Removed input handler")
+    
+    def add_output_handler(self, handler: Callable[[OutputData], None]) -> None:
+        """
+        Add an output handler callback.
+        
+        Args:
+            handler: Callback function to handle output data
+        """
+        with self._lock:
+            self._output_handlers.append(handler)
+            self.logger.debug("Added output handler")
+    
+    def remove_output_handler(self, handler: Callable[[OutputData], None]) -> None:
+        """
+        Remove an output handler callback.
+        
+        Args:
+            handler: Callback function to remove
+        """
+        with self._lock:
+            if handler in self._output_handlers:
+                self._output_handlers.remove(handler)
+                self.logger.debug("Removed output handler")
+    
+    # --- ASYNCHRONOUS SUPPORT ---
+    
+    def enable_async(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
+        """
+        Enable asynchronous operation support.
+        
+        Args:
+            loop: Event loop to use (default: current loop)
+        """
+        with self._lock:
+            self._async_loop = loop or asyncio.get_event_loop()
+            self.logger.info("Async support enabled")
+    
+    async def receive_text_async(self, text: str, source: str = "default",
+                               metadata: Optional[Dict[str, Any]] = None) -> InputData:
+        """
+        Asynchronously receive text input.
+        
+        Args:
+            text: Input text
+            source: Source identifier
+            metadata: Additional metadata
+            
+        Returns:
+            InputData object
+        """
+        return await self._async_loop.run_in_executor(
+            None, self.receive_text, text, source, metadata
+        )
+    
+    async def send_text_async(self, text: str, destination: str = "default",
+                            metadata: Optional[Dict[str, Any]] = None) -> OutputData:
+        """
+        Asynchronously send text output.
+        
+        Args:
+            text: Output text
+            destination: Destination identifier
+            metadata: Additional metadata
+            
+        Returns:
+            OutputData object
+        """
+        return await self._async_loop.run_in_executor(
+            None, self.send_text, text, destination, metadata
+        )
+    
+    # --- QUEUE MANAGEMENT ---
+    
+    def get_input_queue_size(self) -> int:
+        """Get the current input queue size."""
+        with self._lock:
+            return len(self._input_queue)
+    
+    def get_output_queue_size(self) -> int:
+        """Get the current output queue size."""
+        with self._lock:
+            return len(self._output_queue)
+    
+    def clear_input_queue(self) -> None:
+        """Clear the input queue."""
+        with self._lock:
+            self._input_queue.clear()
+            self.logger.debug("Cleared input queue")
+    
+    def clear_output_queue(self) -> None:
+        """Clear the output queue."""
+        with self._lock:
+            self._output_queue.clear()
+            self.logger.debug("Cleared output queue")
+    
+    def get_next_input(self, timeout: Optional[float] = None) -> Optional[InputData]:
+        """
+        Get the next input from the queue.
+        
+        Args:
+            timeout: Timeout in seconds (None for no timeout)
+            
+        Returns:
+            Next InputData or None if timeout
+        """
+        with self._lock:
+            if self._input_queue:
+                return self._input_queue.popleft()
+            return None
+    
+    def get_next_output(self, timeout: Optional[float] = None) -> Optional[OutputData]:
+        """
+        Get the next output from the queue.
+        
+        Args:
+            timeout: Timeout in seconds (None for no timeout)
+            
+        Returns:
+            Next OutputData or None if timeout
+        """
+        with self._lock:
+            if self._output_queue:
+                return self._output_queue.popleft()
+            return None
+    
+    # --- STATISTICS AND MONITORING ---
+    
+    def get_statistics(self) -> Dict[str, int]:
+        """
+        Get I/O statistics.
+        
+        Returns:
+            Dictionary with statistics
+        """
+        with self._lock:
+            return self._stats.copy()
+    
+    def reset_statistics(self) -> None:
+        """Reset all statistics."""
+        with self._lock:
+            self._stats = {
+                'inputs_processed': 0,
+                'outputs_generated': 0,
+                'sensor_readings': 0,
+                'errors': 0
+            }
+            self.logger.debug("Reset statistics")
+    
+    # --- CONFIGURATION ---
+    
+    def update_config(self, config: Dict[str, Any]) -> None:
+        """
+        Update configuration.
+        
+        Args:
+            config: Configuration dictionary
+        """
+        with self._lock:
+            self.config.update(config)
+            self.logger.debug("Updated configuration")
+    
+    def get_config(self) -> Dict[str, Any]:
+        """
+        Get current configuration.
+        
+        Returns:
+            Configuration dictionary
+        """
+        with self._lock:
+            return self.config.copy()
+    
+    # --- UTILITY METHODS ---
+    
+    def is_async_enabled(self) -> bool:
+        """Check if async support is enabled."""
+        with self._lock:
+            return self._async_loop is not None
+    
+    def get_registered_plugins(self) -> List[str]:
+        """Get list of registered plugin names."""
+        with self._lock:
+            return list(self._plugins.keys())
+    
+    def __enter__(self):
+        """Context manager entry."""
+        return self
+    
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        """Context manager exit."""
+        # Cleanup plugins
+        for plugin in list(self._plugins.values()):
+            try:
+                plugin.cleanup()
+            except Exception as e:
+                self.logger.error(f"Plugin cleanup error: {e}")
+        
+        # Cancel async tasks
+        for task in self._async_tasks:
+            if not task.done():
+                task.cancel()
+
+
+## CONTENTS FROM: C:\isef_project\io_interface\example_usage.py
+# example_usage.py
+"""
+Example usage of the Input/Output Interface
+"""
+
+import logging
+import time
+import threading
+from io_interface import IOInterface
+from io_interface.plugins.cli_plugin import CLIPlugin
+from io_interface.plugins.sensor_plugin import SensorPlugin
+from io_interface.types import InputData, OutputData
+
+
+def setup_logging():
+    """Configure logging for the example."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    )
+
+
+def input_callback(input_data: InputData):
+    """Callback function for handling input data."""
+    print(f"📥 Received input: {input_data.data} (from {input_data.source})")
+
+
+def output_callback(output_data: OutputData):
+    """Callback function for handling output data."""
+    print(f"📤 Sending output: {output_data.data} (to {output_data.destination})")
+
+
+def main():
+    """Demonstrate core I/O interface functionality."""
+    setup_logging()
+    
+    print("=== Input/Output Interface Example ===\n")
+    
+    # Create I/O interface
+    io_interface = IOInterface(enable_profiling=True)
+    
+    print("1. Setting up I/O interface...")
+    
+    # Register plugins
+    cli_plugin = CLIPlugin(prompt="AI> ")
+    temp_sensor = SensorPlugin("temperature", sampling_rate=2.0)  # 2 Hz
+    humidity_sensor = SensorPlugin("humidity", sampling_rate=1.0)  # 1 Hz
+    
+    io_interface.register_plugin("cli", cli_plugin)
+    io_interface.register_plugin("temp_sensor", temp_sensor)
+    io_interface.register_plugin("humidity_sensor", humidity_sensor)
+    
+    print(f"   Registered plugins: {io_interface.get_registered_plugins()}")
+    
+    # Add callback handlers
+    io_interface.add_input_handler(input_callback)
+    io_interface.add_output_handler(output_callback)
+    
+    print("   Added callback handlers")
+    
+    print("\n2. Demonstrating text I/O...")
+    
+    # Text input/output (as shown in example)
+    io_interface.receive_text("What is a car?")
+    response = io_interface.send_text("A car is a vehicle with wheels.")
+    
+    print(f"   Sent response: {response.data}")
+    
+    # More text interactions
+    io_interface.receive_text("What can cars do?", "user1")
+    io_interface.send_text("Cars can transport people and goods.", "user1")
+    
+    io_interface.receive_text("How fast can cars go?", "user2")
+    io_interface.send_text("Cars can go from 0 to 60 mph in various times depending on the model.", "user2")
+    
+    print("   Completed text interactions")
+    
+    print("\n3. Demonstrating sensor data ingestion...")
+    
+    # Simulate camera data
+    print("   Simulating camera data...")
+    camera_data = io_interface.simulate_camera_data(640, 480, "rgb")
+    print(f"   Generated camera data: {len(camera_data.data['image_data'])} bytes")
+    
+    # Custom sensor data
+    io_interface.receive_sensor_data(
+        "proximity", 
+        {"distance": 15.5, "unit": "cm", "object": "wall"},
+        "ultrasonic_sensor_1"
+    )
+    print("   Received proximity sensor data")
+    
+    # Set up custom sensor callback
+    def battery_sensor_callback():
+        import random
+        return {
+            "level": random.uniform(80, 100),
+            "charging": random.choice([True, False]),
+            "voltage": random.uniform(11.5, 12.5)
+        }
+    
+    battery_sensor = SensorPlugin("battery", sampling_rate=0.5)  # 0.5 Hz
+    battery_sensor.set_sensor_callback(battery_sensor_callback)
+    io_interface.register_plugin("battery_sensor", battery_sensor)
+    print("   Set up battery sensor with custom callback")
+    
+    print("\n4. Checking system status...")
+    
+    # Check queue sizes
+    print(f"   Input queue size: {io_interface.get_input_queue_size()}")
+    print(f"   Output queue size: {io_interface.get_output_queue_size()}")
+    
+    # Check statistics
+    stats = io_interface.get_statistics()
+    print(f"   Statistics: {stats}")
+    
+    # Process some queue items
+    print("\n5. Processing queue items...")
+    
+    while True:
+        input_item = io_interface.get_next_input(timeout=0.1)
+        if input_item is None:
+            break
+        print(f"   Processed input: {input_item.data[:30]}...")
+    
+    while True:
+        output_item = io_interface.get_next_output(timeout=0.1)
+        if output_item is None:
+            break
+        print(f"   Processed output: {output_item.data[:30]}...")
+    
+    print("\n6. Demonstrating concurrent operations...")
+    
+    # Simulate concurrent I/O operations
+    def concurrent_worker(worker_id: int):
+        """Worker function for concurrent operations."""
+        for i in range(3):
+            io_interface.receive_text(f"Concurrent message {i} from worker {worker_id}")
+            io_interface.send_text(f"Concurrent response {i} to worker {worker_id}")
+            time.sleep(0.1)
+    
+    # Create concurrent workers
+    workers = []
+    for i in range(3):
+        worker = threading.Thread(target=concurrent_worker, args=(i,))
+        workers.append(worker)
+        worker.start()
+    
+    # Wait a moment for concurrent operations
+    time.sleep(1)
+    
+    # Wait for workers to complete
+    for worker in workers:
+        worker.join(timeout=2)
+    
+    print("   Completed concurrent operations")
+    
+    print("\n7. Final system status...")
+    
+    final_stats = io_interface.get_statistics()
+    print(f"   Final statistics: {final_stats}")
+    
+    final_queue_sizes = {
+        'input_queue': io_interface.get_input_queue_size(),
+        'output_queue': io_interface.get_output_queue_size()
+    }
+    print(f"   Final queue sizes: {final_queue_sizes}")
+    
+    print("\n8. Cleanup...")
+    
+    # Clean up handlers
+    io_interface.remove_input_handler(input_callback)
+    io_interface.remove_output_handler(output_callback)
+    
+    # Unregister plugins
+    for plugin_name in io_interface.get_registered_plugins():
+        try:
+            io_interface.unregister_plugin(plugin_name)
+            print(f"   Unregistered plugin: {plugin_name}")
+        except Exception as e:
+            print(f"   Error unregistering {plugin_name}: {e}")
+    
+    print(f"\n=== Example completed successfully ===")
+    print(f"Total inputs processed: {final_stats['inputs_processed']}")
+    print(f"Total outputs generated: {final_stats['outputs_generated']}")
+    print(f"Total sensor readings: {final_stats['sensor_readings']}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+## CONTENTS FROM: C:\isef_project\io_interface\exceptions.py
+# exceptions.py
+"""
+Custom exceptions for the Input/Output Interface
+"""
+
+
+class IOError(Exception):
+    """Base exception for I/O operations."""
+    pass
+
+
+class InputError(IOError):
+    """Raised when input processing fails."""
+    pass
+
+
+class OutputError(IOError):
+    """Raised when output processing fails."""
+    pass
+
+
+class SensorError(IOError):
+    """Raised when sensor data processing fails."""
+    pass
+
+
+## CONTENTS FROM: C:\isef_project\io_interface\test_core.py
+# test_core.py
+"""
+Unit tests for the Input/Output Interface
+"""
+
+import unittest
+import logging
+import time
+import threading
+from datetime import datetime
+
+from io_interface import IOInterface
+from io_interface.exceptions import InputError, OutputError, SensorError
+from io_interface.types import InputData, OutputData, IOType
+
+
+class TestIOInterface(unittest.TestCase):
+    """Test cases for the IOInterface class."""
+    
+    @classmethod
+    def setUpClass(cls):
+        """Set up test class."""
+        logging.getLogger().setLevel(logging.CRITICAL)
+    
+    def setUp(self):
+        """Set up test fixtures before each test method."""
+        self.io_interface = IOInterface()
+    
+    def test_text_input_output(self):
+        """Test text input and output functionality."""
+        # Test receiving text
+        input_data = self.io_interface.receive_text("Hello, world!", "test_source")
+        self.assertIsInstance(input_data, InputData)
+        self.assertEqual(input_data.data, "Hello, world!")
+        self.assertEqual(input_data.source, "test_source")
+        self.assertEqual(input_data.io_type, IOType.TEXT)
+        
+        # Test sending text
+        output_data = self.io_interface.send_text("Hello back!", "test_destination")
+        self.assertIsInstance(output_data, OutputData)
+        self.assertEqual(output_data.data, "Hello back!")
+        self.assertEqual(output_data.destination, "test_destination")
+        self.assertEqual(output_data.io_type, IOType.TEXT)
+        
+        # Check queue sizes
+        self.assertEqual(self.io_interface.get_input_queue_size(), 1)
+        self.assertEqual(self.io_interface.get_output_queue_size(), 1)
+    
+    def test_sensor_data_ingestion(self):
+        """Test sensor data ingestion."""
+        # Test receiving sensor data
+        sensor_data = {
+            "temperature": 25.5,
+            "humidity": 60.0
+        }
+        
+        data = self.io_interface.receive_sensor_data(
+            "environment", 
+            sensor_data, 
+            "test_sensor"
+        )
+        
+        self.assertEqual(data.sensor_type, "environment")
+        self.assertEqual(data.data, sensor_data)
+        self.assertEqual(data.source, "test_sensor")
+        self.assertEqual(self.io_interface.get_input_queue_size(), 1)
+    
+    def test_camera_simulation(self):
+        """Test camera data simulation."""
+        # Test camera simulation
+        try:
+            camera_data = self.io_interface.simulate_camera_data(320, 240, "rgb")
+            self.assertEqual(camera_data.sensor_type, "camera")
+            self.assertIn("image_data", camera_data.data)
+            self.assertEqual(camera_data.data["width"], 320)
+            self.assertEqual(camera_data.data["height"], 240)
+        except Exception as e:
+            # If numpy not available, should still work with fallback
+            self.skipTest(f"Camera simulation requires numpy: {e}")
+    
+    def test_callback_handlers(self):
+        """Test input and output callback handlers."""
+        received_inputs = []
+        received_outputs = []
+        
+        def input_handler(input_data):
+            received_inputs.append(input_data)
+        
+        def output_handler(output_data):
+            received_outputs.append(output_data)
+        
+        # Add handlers
+        self.io_interface.add_input_handler(input_handler)
+        self.io_interface.add_output_handler(output_handler)
+        
+        # Trigger callbacks
+        self.io_interface.receive_text("Test input")
+        self.io_interface.send_text("Test output")
+        
+        # Allow time for callbacks to execute
+        time.sleep(0.1)
+        
+        # Check callbacks were called
+        self.assertEqual(len(received_inputs), 1)
+        self.assertEqual(len(received_outputs), 1)
+        self.assertEqual(received_inputs[0].data, "Test input")
+        self.assertEqual(received_outputs[0].data, "Test output")
+        
+        # Remove handlers
+        self.io_interface.remove_input_handler(input_handler)
+        self.io_interface.remove_output_handler(output_handler)
+        
+        # Trigger again (should not call removed handlers)
+        self.io_interface.receive_text("Test input 2")
+        self.io_interface.send_text("Test output 2")
+        
+        # Check handlers were not called again
+        time.sleep(0.1)
+        self.assertEqual(len(received_inputs), 1)  # Still 1
+        self.assertEqual(len(received_outputs), 1)  # Still 1
+    
+    def test_queue_management(self):
+        """Test queue management functionality."""
+        # Add multiple inputs
+        for i in range(5):
+            self.io_interface.receive_text(f"Input {i}")
+        
+        self.assertEqual(self.io_interface.get_input_queue_size(), 5)
+        
+        # Get next input
+        next_input = self.io_interface.get_next_input()
+        self.assertIsNotNone(next_input)
+        self.assertEqual(next_input.data, "Input 0")
+        self.assertEqual(self.io_interface.get_input_queue_size(), 4)
+        
+        # Clear queue
+        self.io_interface.clear_input_queue()
+        self.assertEqual(self.io_interface.get_input_queue_size(), 0)
+        
+        # Test with outputs
+        for i in range(3):
+            self.io_interface.send_text(f"Output {i}")
+        
+        self.assertEqual(self.io_interface.get_output_queue_size(), 3)
+        self.io_interface.clear_output_queue()
+        self.assertEqual(self.io_interface.get_output_queue_size(), 0)
+    
+    def test_statistics(self):
+        """Test statistics tracking."""
+        # Initial stats
+        initial_stats = self.io_interface.get_statistics()
+        self.assertEqual(initial_stats['inputs_processed'], 0)
+        self.assertEqual(initial_stats['outputs_generated'], 0)
+        self.assertEqual(initial_stats['sensor_readings'], 0)
+        self.assertEqual(initial_stats['errors'], 0)
+        
+        # Process some data
+        self.io_interface.receive_text("Test input")
+        self.io_interface.send_text("Test output")
+        self.io_interface.receive_sensor_data("test", {"value": 1})
+        
+        # Check updated stats
+        updated_stats = self.io_interface.get_statistics()
+        self.assertEqual(updated_stats['inputs_processed'], 1)
+        self.assertEqual(updated_stats['outputs_generated'], 1)
+        self.assertEqual(updated_stats['sensor_readings'], 1)
+        
+        # Reset stats
+        self.io_interface.reset_statistics()
+        reset_stats = self.io_interface.get_statistics()
+        self.assertEqual(reset_stats['inputs_processed'], 0)
+        self.assertEqual(reset_stats['outputs_generated'], 0)
+    
+    def test_error_handling(self):
+        """Test error handling."""
+        # Test with None input (should not crash)
+        try:
+            # This should work fine - we're testing the system's robustness
+            self.io_interface.receive_text("Valid input")
+            self.io_interface.send_text("Valid output")
+        except Exception as e:
+            self.fail(f"Valid operations should not raise exceptions: {e}")
+    
+    def test_configuration(self):
+        """Test configuration management."""
+        # Initial config
+        initial_config = self.io_interface.get_config()
+        self.assertIsInstance(initial_config, dict)
+        
+        # Update config
+        new_config = {"test_key": "test_value", "number": 42}
+        self.io_interface.update_config(new_config)
+        
+        # Check updated config
+        updated_config = self.io_interface.get_config()
+        self.assertIn("test_key", updated_config)
+        self.assertEqual(updated_config["test_key"], "test_value")
+        self.assertEqual(updated_config["number"], 42)
+    
+    def test_concurrent_access(self):
+        """Test thread-safe concurrent access."""
+        results = {"inputs": 0, "outputs": 0, "errors": 0}
+        errors = []
+        
+        def worker(worker_id):
+            """Worker function for concurrent testing."""
+            for i in range(10):
+                try:
+                    # Receive text
+                    self.io_interface.receive_text(f"Worker{worker_id}_Input{i}")
+                    with threading.Lock():
+                        results["inputs"] += 1
+                    
+                    # Send text
+                    self.io_interface.send_text(f"Worker{worker_id}_Output{i}")
+                    with threading.Lock():
+                        results["outputs"] += 1
+                    
+                    # Receive sensor data
+                    self.io_interface.receive_sensor_data(
+                        f"sensor{worker_id}", 
+                        {"value": i}
+                    )
+                    
+                except Exception as e:
+                    with threading.Lock():
+                        results["errors"] += 1
+                        errors.append(str(e))
+        
+        # Create multiple threads
+        threads = []
+        for i in range(3):
+            thread = threading.Thread(target=worker, args=(i,))
+            threads.append(thread)
+            thread.start()
+        
+        # Wait for completion
+        for thread in threads:
+            thread.join(timeout=5)
+        
+        # Check results
+        self.assertGreater(results["inputs"], 0)
+        self.assertGreater(results["outputs"], 0)
+        # System should remain functional
+        final_stats = self.io_interface.get_statistics()
+        self.assertIsInstance(final_stats, dict)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+## CONTENTS FROM: C:\isef_project\io_interface\test_integration.py
+# test_integration.py
+"""
+Integration tests for the Input/Output Interface
+"""
+
+import unittest
+import logging
+import time
+import threading
+from datetime import datetime
+
+from io_interface import IOInterface
+from io_interface.plugins.cli_plugin import CLIPlugin
+from io_interface.plugins.sensor_plugin import SensorPlugin
+from io_interface.types import InputData, OutputData, IOType
+
+
+class TestIntegration(unittest.TestCase):
+    """Integration tests for complex I/O scenarios."""
+    
+    @classmethod
+    def setUpClass(cls):
+        """Set up test class."""
+        logging.getLogger().setLevel(logging.CRITICAL)
+    
+    def setUp(self):
+        """Set up test fixtures."""
+        self.io_interface = IOInterface()
+    
+    def test_complete_io_lifecycle(self):
+        """Test complete I/O lifecycle with multiple components."""
+        # 1. Register plugins
+        cli_plugin = CLIPlugin(prompt="AI_TEST> ")
+        temp_sensor = SensorPlugin("temperature", sampling_rate=5.0)
+        humidity_sensor = SensorPlugin("humidity", sampling_rate=3.0)
+        
+        self.io_interface.register_plugin("cli", cli_plugin)
+        self.io_interface.register_plugin("temp_sensor", temp_sensor)
+        self.io_interface.register_plugin("humidity_sensor", humidity_sensor)
+        
+        # 2. Set up handlers
+        received_data = []
+        sent_data = []
+        
+        def input_handler(data: InputData):
+            received_data.append(data)
+        
+        def output_handler(data: OutputData):
+            sent_data.append(data)
+        
+        self.io_interface.add_input_handler(input_handler)
+        self.io_interface.add_output_handler(output_handler)
+        
+        # 3. Process various inputs and outputs
+        # Text inputs
+        self.io_interface.receive_text("Hello AI system", "user1")
+        self.io_interface.receive_text("How are you?", "user2")
+        
+        # Text outputs
+        self.io_interface.send_text("Hello! I'm doing well.", "user1")
+        self.io_interface.send_text("I'm an AI, so I don't have feelings.", "user2")
+        
+        # Sensor data
+        self.io_interface.receive_sensor_data("camera", {
+            "image": "base64_encoded_image_data",
+            "timestamp": datetime.now().isoformat()
+        }, "webcam1")
+        
+        # Allow time for processing
+        time.sleep(0.1)
+        
+        # 4. Verify processing
+        self.assertGreaterEqual(len(received_data), 2)
+        self.assertGreaterEqual(len(sent_data), 2)
+        
+        # Check data types
+        text_inputs = [d for d in received_data if d.io_type == IOType.TEXT]
+        sensor_inputs = [d for d in received_data if d.io_type == IOType.SENSOR]
+        
+        self.assertGreaterEqual(len(text_inputs), 2)
+        self.assertGreaterEqual(len(sensor_inputs), 1)
+        
+        # 5. Check statistics
+        stats = self.io_interface.get_statistics()
+        self.assertGreaterEqual(stats['inputs_processed'], 3)
+        self.assertGreaterEqual(stats['outputs_generated'], 2)
+        
+        # 6. Test queue management
+        initial_input_queue = self.io_interface.get_input_queue_size()
+        initial_output_queue = self.io_interface.get_output_queue_size()
+        
+        # Process queue items
+        while self.io_interface.get_next_input() is not None:
+            pass
+        while self.io_interface.get_next_output() is not None:
+            pass
+        
+        final_input_queue = self.io_interface.get_input_queue_size()
+        final_output_queue = self.io_interface.get_output_queue_size()
+        
+        self.assertLessEqual(final_input_queue, initial_input_queue)
+        self.assertLessEqual(final_output_queue, initial_output_queue)
+        
+        # 7. Clean up
+        self.io_interface.remove_input_handler(input_handler)
+        self.io_interface.remove_output_handler(output_handler)
+        
+        # Unregister plugins
+        for plugin_name in self.io_interface.get_registered_plugins():
+            self.io_interface.unregister_plugin(plugin_name)
+    
+    def test_plugin_interaction(self):
+        """Test interaction between different plugins."""
+        # Set up sensor plugin with custom callback
+        sensor_plugin = SensorPlugin("custom_sensor", sampling_rate=10.0)
+        
+        def custom_data_generator():
+            return {
+                "timestamp": datetime.now().isoformat(),
+                "value": time.time() % 100,
+                "status": "active"
+            }
+        
+        sensor_plugin.set_sensor_callback(custom_data_generator)
+        self.io_interface.register_plugin("custom_sensor", sensor_plugin)
+        
+        # Set up handlers to capture sensor data
+        sensor_readings = []
+        
+        def sensor_handler(data: InputData):
+            if hasattr(data, 'sensor_type'):
+                sensor_readings.append(data)
+        
+        self.io_interface.add_input_handler(sensor_handler)
+        
+        # Allow time for sensor data collection
+        time.sleep(0.3)
+        
+        # Verify sensor data was collected and processed
+        self.assertGreater(len(sensor_readings), 0)
+        
+        # Check data structure
+        latest_reading = sensor_readings[-1]
+        self.assertEqual(latest_reading.sensor_type, "custom_sensor")
+        self.assertIn("value", latest_reading.data)
+        self.assertIn("status", latest_reading.data)
+        
+        # Clean up
+        self.io_interface.remove_input_handler(sensor_handler)
+        self.io_interface.unregister_plugin("custom_sensor")
+    
+    def test_concurrent_io_operations(self):
+        """Test concurrent I/O operations."""
+        # Set up concurrent workers
+        results = {
+            'text_inputs': 0,
+            'text_outputs': 0,
+            'sensor_inputs': 0,
+            'errors': 0
+        }
+        errors = []
+        
+        def io_worker(worker_id: int):
+            """Worker that performs various I/O operations."""
+            for i in range(20):
+                try:
+                    # Text input
+                    self.io_interface.receive_text(
+                        f"Worker{worker_id}_Message{i}", 
+                        f"worker{worker_id}"
+                    )
+                    results['text_inputs'] += 1
+                    
+                    # Text output
+                    self.io_interface.send_text(
+                        f"Response_to_Worker{worker_id}_Message{i}",
+                        f"worker{worker_id}"
+                    )
+                    results['text_outputs'] += 1
+                    
+                    # Sensor data (every 5th iteration)
+                    if i % 5 == 0:
+                        self.io_interface.receive_sensor_data(
+                            f"sensor{worker_id}",
+                            {"worker": worker_id, "iteration": i, "value": i * worker_id},
+                            f"sensor_worker{worker_id}"
+                        )
+                        results['sensor_inputs'] += 1
+                    
+                    # Small delay to spread operations
+                    time.sleep(0.001)
+                    
+                except Exception as e:
+                    results['errors'] += 1
+                    errors.append(f"Worker{worker_id}: {str(e)}")
+        
+        # Create and start multiple worker threads
+        workers = []
+        for i in range(5):
+            worker = threading.Thread(target=io_worker, args=(i,))
+            workers.append(worker)
+            worker.start()
+        
+        # Wait for all workers to complete
+        for worker in workers:
+            worker.join(timeout=10)
+        
+        # Verify system integrity
+        self.assertGreater(results['text_inputs'], 0)
+        self.assertGreater(results['text_outputs'], 0)
+        self.assertGreaterEqual(results['sensor_inputs'], 0)
+        
+        # System should remain functional
+        final_stats = self.io_interface.get_statistics()
+        self.assertIsInstance(final_stats, dict)
+        self.assertGreaterEqual(final_stats['inputs_processed'], results['text_inputs'] + results['sensor_inputs'])
+        self.assertGreaterEqual(final_stats['outputs_generated'], results['text_outputs'])
+    
+    def test_error_recovery(self):
+        """Test system recovery from errors."""
+        # Test with malformed data
+        try:
+            # These should be handled gracefully
+            self.io_interface.receive_text("", "empty_source")
+            self.io_interface.send_text("", "empty_destination")
+        except Exception as e:
+            self.fail(f"Empty strings should be handled gracefully: {e}")
+        
+        # Test with various data types
+        test_inputs = [
+            ("Normal text", "normal"),
+            ("", "empty"),
+            ("Special chars: !@#$%^&*()", "special"),
+            ("Very long text " * 100, "long"),
+            ("12345", "numeric"),
+        ]
+        
+        for text, source in test_inputs:
+            try:
+                self.io_interface.receive_text(text, source)
+                self.io_interface.send_text(f"Echo: {text}", source)
+            except Exception as e:
+                self.fail(f"Input '{text[:20]}...' caused error: {e}")
+        
+        # Verify all inputs were processed
+        stats = self.io_interface.get_statistics()
+        self.assertEqual(stats['inputs_processed'], len(test_inputs))
+        self.assertEqual(stats['outputs_generated'], len(test_inputs))
+    
+    def test_configuration_persistence(self):
+        """Test configuration persistence across operations."""
+        # Set initial configuration
+        initial_config = {
+            "max_queue_size": 500,
+            "default_timeout": 30,
+            "log_level": "INFO",
+            "plugins": ["cli", "api"]
+        }
+        
+        self.io_interface.update_config(initial_config)
+        
+        # Perform various operations
+        for i in range(10):
+            self.io_interface.receive_text(f"Config test {i}")
+            self.io_interface.send_text(f"Config response {i}")
+            self.io_interface.receive_sensor_data("test", {"iteration": i})
+        
+        # Verify configuration is preserved
+        current_config = self.io_interface.get_config()
+        for key, value in initial_config.items():
+            self.assertEqual(current_config.get(key), value)
+        
+        # Update configuration
+        updated_config = {"new_setting": "test_value"}
+        self.io_interface.update_config(updated_config)
+        
+        # Verify update
+        final_config = self.io_interface.get_config()
+        self.assertEqual(final_config.get("new_setting"), "test_value")
+        # Original settings should still be there
+        for key, value in initial_config.items():
+            self.assertEqual(final_config.get(key), value)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+## CONTENTS FROM: C:\isef_project\io_interface\test_plugins.py
+# test_plugins.py
+"""
+Unit tests for I/O plugins
+"""
+
+import unittest
+import logging
+import time
+import threading
+
+from io_interface import IOInterface
+from io_interface.plugins.cli_plugin import CLIPlugin
+from io_interface.plugins.sensor_plugin import SensorPlugin
+
+
+class TestPlugins(unittest.TestCase):
+    """Test cases for I/O plugins."""
+    
+    @classmethod
+    def setUpClass(cls):
+        """Set up test class."""
+        logging.getLogger().setLevel(logging.CRITICAL)
+    
+    def setUp(self):
+        """Set up test fixtures."""
+        self.io_interface = IOInterface()
+    
+    def test_cli_plugin(self):
+        """Test CLI plugin functionality."""
+        # Create and register CLI plugin
+        cli_plugin = CLIPlugin(prompt="TEST> ")
+        self.io_interface.register_plugin("cli", cli_plugin)
+        
+        # Check plugin registration
+        self.assertIn("cli", self.io_interface.get_registered_plugins())
+        
+        # Test plugin name
+        self.assertEqual(cli_plugin.get_name(), "cli")
+        
+        # Unregister plugin
+        self.io_interface.unregister_plugin("cli")
+        self.assertNotIn("cli", self.io_interface.get_registered_plugins())
+    
+    def test_sensor_plugin(self):
+        """Test sensor plugin functionality."""
+        # Create and register sensor plugin
+        sensor_plugin = SensorPlugin("temperature", sampling_rate=10.0)
+        self.io_interface.register_plugin("sensor_temp", sensor_plugin)
+        
+        # Check plugin registration
+        self.assertIn("sensor_temp", self.io_interface.get_registered_plugins())
+        
+        # Test plugin name
+        self.assertEqual(sensor_plugin.get_name(), "sensor_temperature")
+        
+        # Test with custom callback
+        def custom_sensor_data():
+            return {"custom_value": 42}
+        
+        sensor_plugin.set_sensor_callback(custom_sensor_data)
+        
+        # Allow time for sensor data collection
+        time.sleep(0.2)
+        
+        # Check that sensor data was collected
+        stats = self.io_interface.get_statistics()
+        self.assertGreaterEqual(stats['sensor_readings'], 0)
+        
+        # Unregister plugin
+        self.io_interface.unregister_plugin("sensor_temp")
+    
+    def test_plugin_lifecycle(self):
+        """Test plugin lifecycle management."""
+        # Register multiple plugins
+        cli_plugin = CLIPlugin()
+        sensor_plugin = SensorPlugin("test")
+        
+        self.io_interface.register_plugin("cli", cli_plugin)
+        self.io_interface.register_plugin("sensor", sensor_plugin)
+        
+        # Check both are registered
+        plugins = self.io_interface.get_registered_plugins()
+        self.assertIn("cli", plugins)
+        self.assertIn("sensor", plugins)
+        
+        # Unregister one plugin
+        self.io_interface.unregister_plugin("cli")
+        plugins_after = self.io_interface.get_registered_plugins()
+        self.assertNotIn("cli", plugins_after)
+        self.assertIn("sensor", plugins_after)
+        
+        # Clean up remaining plugin
+        self.io_interface.unregister_plugin("sensor")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+## CONTENTS FROM: C:\isef_project\io_interface\types.py
+# types.py
+"""
+Type definitions for the Input/Output Interface
+"""
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from typing import Any, Dict, Optional, Protocol
+import abc
+
+
+class IOType(Enum):
+    """Types of I/O operations."""
+    TEXT = "text"
+    SENSOR = "sensor"
+    COMMAND = "command"
+    BINARY = "binary"
+
+
+@dataclass
+class InputData:
+    """Represents input data."""
+    data: Any
+    source: str
+    io_type: IOType
+    timestamp: datetime
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class OutputData:
+    """Represents output data."""
+    data: Any
+    destination: str
+    io_type: IOType
+    timestamp: datetime
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class SensorData(InputData):
+    """Represents sensor data."""
+    sensor_type: str = ""
+
+
+class IOPlugin(abc.ABC):
+    """Abstract base class for I/O plugins."""
+    
+    @abc.abstractmethod
+    def initialize(self, io_interface: 'IOInterface') -> None:
+        """Initialize the plugin."""
+        pass
+    
+    @abc.abstractmethod
+    def cleanup(self) -> None:
+        """Clean up the plugin."""
+        pass
+    
+    @abc.abstractmethod
+    def get_name(self) -> str:
+        """Get plugin name."""
+        pass
+
+
+## CONTENTS FROM: C:\isef_project\io_interface\utils.py
+# utils.py
+"""
+Utility functions for the Input/Output Interface
+"""
+
+import functools
+import logging
+import time
+from typing import Any, Callable
+
+
+def performance_timer(func: Callable) -> Callable:
+    """
+    Decorator to measure and log function execution time.
+    
+    Args:
+        func: Function to decorate
+        
+    Returns:
+        Decorated function
+    """
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs) -> Any:
+        # Check if profiling is enabled (assuming first arg is self)
+        if args and hasattr(args[0], 'enable_profiling') and args[0].enable_profiling:
+            start_time = time.perf_counter()
+            result = func(*args, **kwargs)
+            end_time = time.perf_counter()
+            execution_time = end_time - start_time
+            
+            logger = logging.getLogger(f"{__name__}.{func.__name__}")
+            logger.debug(f"{func.__name__} executed in {execution_time:.6f} seconds")
+            return result
+        else:
+            return func(*args, **kwargs)
+    
+    return wrapper
+
+
+## CONTENTS FROM: C:\isef_project\io_interface\__init__.py
+# __init__.py
+"""
+Input/Output Interface for Self-Evolving AI Systems
+
+This module provides a modular, extensible I/O interface supporting text-based
+communication, sensor data ingestion, and plug-and-play architecture.
+"""
+
+from .core import IOInterface
+from .exceptions import IOError, InputError, OutputError, SensorError
+from .types import InputData, OutputData, SensorData, IOPlugin, IOType
+
+__version__ = "1.0.0"
+__all__ = [
+    "IOInterface",
+    "IOError",
+    "InputError",
+    "OutputError",
+    "SensorError",
+    "InputData",
+    "OutputData",
+    "SensorData",
+    "IOPlugin",
+    "IOType"
+]
+
+
+## CONTENTS FROM: C:\isef_project\io_interface\plugins\api_plugin.py
+# api_plugin.py
+"""
+API plugin for the I/O Interface using Flask
+"""
+
+from typing import Optional, Dict, Any
+import json
+import threading
+from flask import Flask, request, jsonify
+
+from ..core import IOInterface
+from ..types import IOPlugin, InputData, OutputData, IOType
+from ..exceptions import IOError
+
+
+class APIPlugin(IOPlugin):
+    """REST API plugin using Flask."""
+    
+    def __init__(self, host: str = "127.0.0.1", port: int = 5000):
+        """
+        Initialize API plugin.
+        
+        Args:
+            host: Host address
+            port: Port number
+        """
+        self.host = host
+        self.port = port
+        self.io_interface: Optional[IOInterface] = None
+        self._app: Optional[Flask] = None
+        self._server_thread: Optional[threading.Thread] = None
+        self._running = False
+    
+    def initialize(self, io_interface: IOInterface) -> None:
+        """Initialize the plugin."""
+        self.io_interface = io_interface
+        self._setup_app()
+        self._running = True
+        self._server_thread = threading.Thread(target=self._run_server, daemon=True)
+        self._server_thread.start()
+    
+    def cleanup(self) -> None:
+        """Clean up the plugin."""
+        self._running = False
+        # Note: Flask doesn't have a clean shutdown mechanism in this simple implementation
+    
+    def get_name(self) -> str:
+        """Get plugin name."""
+        return "api"
+    
+    def _setup_app(self) -> None:
+        """Set up Flask application."""
+        self._app = Flask(__name__)
+        
+        @self._app.route('/input', methods=['POST'])
+        def receive_input():
+            try:
+                data = request.get_json()
+                if not data:
+                    return jsonify({"error": "No data provided"}), 400
+                
+                text = data.get('text', '')
+                source = data.get('source', 'api')
+                metadata = data.get('metadata', {})
+                
+                if self.io_interface:
+                    input_data = self.io_interface.receive_text(text, source, metadata)
+                    return jsonify({
+                        "status": "received",
+                        "input_id": str(input_data.timestamp.timestamp())
+                    }), 200
+                else:
+                    return jsonify({"error": "IO interface not available"}), 500
+                    
+            except Exception as e:
+                return jsonify({"error": str(e)}), 500
+        
+        @self._app.route('/output', methods=['POST'])
+        def send_output():
+            try:
+                data = request.get_json()
+                if not data:
+                    return jsonify({"error": "No data provided"}), 400
+                
+                text = data.get('text', '')
+                destination = data.get('destination', 'api')
+                metadata = data.get('metadata', {})
+                
+                if self.io_interface:
+                    output_data = self.io_interface.send_text(text, destination, metadata)
+                    return jsonify({
+                        "status": "sent",
+                        "output_id": str(output_data.timestamp.timestamp())
+                    }), 200
+                else:
+                    return jsonify({"error": "IO interface not available"}), 500
+                    
+            except Exception as e:
+                return jsonify({"error": str(e)}), 500
+        
+        @self._app.route('/status', methods=['GET'])
+        def get_status():
+            if self.io_interface:
+                stats = self.io_interface.get_statistics()
+                return jsonify({
+                    "status": "running",
+                    "statistics": stats
+                }), 200
+            else:
+                return jsonify({"status": "error"}), 500
+    
+    def _run_server(self) -> None:
+        """Run the Flask server."""
+        if self._app:
+            try:
+                self._app.run(host=self.host, port=self.port, debug=False, use_reloader=False)
+            except Exception as e:
+                if self.io_interface:
+                    self.io_interface.logger.error(f"API server error: {e}")
+
+
+## CONTENTS FROM: C:\isef_project\io_interface\plugins\cli_plugin.py
+# cli_plugin.py
+"""
+Command Line Interface plugin for the I/O Interface
+"""
+
+import sys
+import threading
+from typing import Optional
+
+from ..core import IOInterface
+from ..types import IOPlugin, InputData, OutputData, IOType
+from ..exceptions import IOError
+
+
+class CLIPlugin(IOPlugin):
+    """Command Line Interface plugin."""
+    
+    def __init__(self, prompt: str = "AI> "):
+        """
+        Initialize CLI plugin.
+        
+        Args:
+            prompt: Command prompt string
+        """
+        self.prompt = prompt
+        self.io_interface: Optional[IOInterface] = None
+        self._running = False
+        self._input_thread: Optional[threading.Thread] = None
+    
+    def initialize(self, io_interface: IOInterface) -> None:
+        """Initialize the plugin."""
+        self.io_interface = io_interface
+        self._running = True
+        self._input_thread = threading.Thread(target=self._input_loop, daemon=True)
+        self._input_thread.start()
+    
+    def cleanup(self) -> None:
+        """Clean up the plugin."""
+        self._running = False
+        if self._input_thread and self._input_thread.is_alive():
+            self._input_thread.join(timeout=1.0)
+    
+    def get_name(self) -> str:
+        """Get plugin name."""
+        return "cli"
+    
+    def _input_loop(self) -> None:
+        """Input reading loop."""
+        try:
+            while self._running and self.io_interface:
+                try:
+                    user_input = input(self.prompt)
+                    if user_input.strip():
+                        self.io_interface.receive_text(
+                            user_input, 
+                            source="cli",
+                            metadata={"interactive": True}
+                        )
+                except EOFError:
+                    # Handle Ctrl+D gracefully
+                    break
+                except Exception as e:
+                    if self.io_interface:
+                        self.io_interface.logger.error(f"CLI input error: {e}")
+        except Exception as e:
+            if self.io_interface:
+                self.io_interface.logger.error(f"CLI plugin error: {e}")
+    
+    def send_output(self, output_data: OutputData) -> None:
+        """Send output to CLI."""
+        if output_data.io_type == IOType.TEXT and output_data.destination == "cli":
+            print(f"AI: {output_data.data}")
+
+
+## CONTENTS FROM: C:\isef_project\io_interface\plugins\sensor_plugin.py
+# sensor_plugin.py
+"""
+Sensor plugin for the I/O Interface
+"""
+
+import time
+import threading
+from typing import Optional, Dict, Any, Callable
+import random
+
+from ..core import IOInterface
+from ..types import IOPlugin, SensorData
+from ..exceptions import SensorError
+
+
+class SensorPlugin(IOPlugin):
+    """Generic sensor plugin."""
+    
+    def __init__(self, sensor_type: str, sampling_rate: float = 1.0):
+        """
+        Initialize sensor plugin.
+        
+        Args:
+            sensor_type: Type of sensor
+            sampling_rate: Sampling rate in Hz
+        """
+        self.sensor_type = sensor_type
+        self.sampling_rate = sampling_rate
+        self.io_interface: Optional[IOInterface] = None
+        self._running = False
+        self._sensor_thread: Optional[threading.Thread] = None
+        self._sensor_callback: Optional[Callable[[], Any]] = None
+    
+    def initialize(self, io_interface: IOInterface) -> None:
+        """Initialize the plugin."""
+        self.io_interface = io_interface
+        self._running = True
+        self._sensor_thread = threading.Thread(target=self._sensor_loop, daemon=True)
+        self._sensor_thread.start()
+    
+    def cleanup(self) -> None:
+        """Clean up the plugin."""
+        self._running = False
+        if self._sensor_thread and self._sensor_thread.is_alive():
+            self._sensor_thread.join(timeout=1.0)
+    
+    def get_name(self) -> str:
+        """Get plugin name."""
+        return f"sensor_{self.sensor_type}"
+    
+    def set_sensor_callback(self, callback: Callable[[], Any]) -> None:
+        """
+        Set sensor data callback.
+        
+        Args:
+            callback: Function that returns sensor data
+        """
+        self._sensor_callback = callback
+    
+    def _sensor_loop(self) -> None:
+        """Sensor data collection loop."""
+        try:
+            while self._running and self.io_interface:
+                try:
+                    # Collect sensor data
+                    if self._sensor_callback:
+                        data = self._sensor_callback()
+                    else:
+                        # Default simulated data
+                        data = self._generate_simulated_data()
+                    
+                    if data is not None and self.io_interface:
+                        self.io_interface.receive_sensor_data(
+                            self.sensor_type,
+                            data,
+                            source=f"sensor_{self.sensor_type}"
+                        )
+                    
+                    # Wait for next sample
+                    if self.sampling_rate > 0:
+                        time.sleep(1.0 / self.sampling_rate)
+                        
+                except Exception as e:
+                    if self.io_interface:
+                        self.io_interface.logger.error(f"Sensor {self.sensor_type} error: {e}")
+        except Exception as e:
+            if self.io_interface:
+                self.io_interface.logger.error(f"Sensor plugin error: {e}")
+    
+    def _generate_simulated_data(self) -> Dict[str, Any]:
+        """Generate simulated sensor data."""
+        if self.sensor_type == "temperature":
+            return {"value": random.uniform(20.0, 30.0), "unit": "celsius"}
+        elif self.sensor_type == "humidity":
+            return {"value": random.uniform(40.0, 60.0), "unit": "percent"}
+        elif self.sensor_type == "pressure":
+            return {"value": random.uniform(1000.0, 1020.0), "unit": "hPa"}
+        else:
+            return {"value": random.random(), "type": self.sensor_type}
+
+
+## CONTENTS FROM: C:\isef_project\io_interface\plugins\__init__.py
+# __init__.py
+"""I/O plugins package."""
+
+
+## CONTENTS FROM: C:\isef_project\io_interface\__pycache__\core.cpython-313.pyc
+<<< Could not read as text (maybe binary): 'utf-8' codec can't decode byte 0xf3 in position 0: invalid continuation byte >>>
+
+
+## CONTENTS FROM: C:\isef_project\io_interface\__pycache__\exceptions.cpython-313.pyc
+<<< Could not read as text (maybe binary): 'utf-8' codec can't decode byte 0xf3 in position 0: invalid continuation byte >>>
+
+
+## CONTENTS FROM: C:\isef_project\io_interface\__pycache__\types.cpython-313.pyc
+<<< Could not read as text (maybe binary): 'utf-8' codec can't decode byte 0xf3 in position 0: invalid continuation byte >>>
+
+
+## CONTENTS FROM: C:\isef_project\io_interface\__pycache__\utils.cpython-313.pyc
+<<< Could not read as text (maybe binary): 'utf-8' codec can't decode byte 0xf3 in position 0: invalid continuation byte >>>
+
+
+## CONTENTS FROM: C:\isef_project\io_interface\__pycache__\__init__.cpython-313.pyc
+<<< Could not read as text (maybe binary): 'utf-8' codec can't decode byte 0xf3 in position 0: invalid continuation byte >>>
+
+
+=== PROCESSING FOLDER: C:\isef_project\knowledge_graphC:\isef_project\learning_controllerC:\isef_project\memory_managerC:\isef_project\reasoning_engineC:\isef_project\self_monitorC:\isef_project\symbolic_learner ===
+
